@@ -1,0 +1,20 @@
+from enum import StrEnum
+
+
+class SystemState(StrEnum):
+    CREATED = "CREATED"
+    INITIALIZING = "INITIALIZING"
+    DEGRADED = "DEGRADED"
+    READY = "READY"
+    FAILED = "FAILED"
+    RECOVERING = "RECOVERING"
+    MAINTENANCE = "MAINTENANCE"
+    LOCKED = "LOCKED"
+
+
+class HealthState(StrEnum):
+    HEALTHY = "HEALTHY"
+    WARNING = "WARNING"
+    DEGRADED = "DEGRADED"
+    RECOVERING = "RECOVERING"
+    CRITICAL = "CRITICAL"
