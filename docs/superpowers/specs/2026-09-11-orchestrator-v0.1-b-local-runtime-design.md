@@ -40,6 +40,8 @@ Al terminar V0.1-B el sistema podrá quedar en uno de estos estados:
 - Todo dato del host se trata como entrada no confiable.
 - Todo hallazgo relevante conserva provenance y evidencia.
 - Los snapshots son inmutables.
+- La inmutabilidad de V0.1-B es profunda: los contratos nuevos solo contienen escalares, enums, UUID, datetimes, otros contratos inmutables y tuplas de esos tipos.
+- Los contratos nuevos no usan `dict`, `list`, `set`, `object` ni `Any` en sus campos.
 - El registro local del Worker es idempotente.
 - Los fallos nunca se convierten silenciosamente en éxito.
 - Los fallos parciales degradan cuando el runtime todavía es utilizable.
@@ -185,7 +187,28 @@ No se guardan secretos en Git, configuración versionada, logs, eventos o snapsh
 
 ## Contratos de discovery
 
-Todos los contratos heredan de `ContractModel`, por lo que son inmutables y rechazan campos desconocidos.
+Todos los contratos heredan de `ContractModel`, rechazan campos desconocidos y cumplen la regla de inmutabilidad profunda de V0.1-B. `Identity`, `Event` y `ContractModel` de V0.1-A permanecen intactos.
+
+```python
+ScalarValue = str | int | float | bool | None
+```
+
+`ProvenanceEntry` contiene `key: str` y `value: ScalarValue`. Toda provenance nueva se representa mediante `tuple[ProvenanceEntry, ...]`, ordenada por `key`.
+
+`IdentitySnapshot` fija:
+
+```text
+identity_id: UUID
+identity_type: IdentityType
+name: str
+owner: str
+origin: str
+trust_level: int  # 0..100
+status: str
+provenance: tuple[ProvenanceEntry, ...]
+```
+
+`identity_to_snapshot(identity: Identity)` realiza la conversión explícita desde V0.1-A, ordena provenance y rechaza valores que no sean `ScalarValue`. El snapshot no conserva por referencia el diccionario legado.
 
 `DiscoveryEvidence` incluye:
 
@@ -194,10 +217,107 @@ Todos los contratos heredan de `ContractModel`, por lo que son inmutables y rech
 - `timestamp` con zona horaria;
 - `method`;
 - `confidence` acotada;
-- `normalized_value`;
+- `normalized_value: ScalarValue`;
 - `raw_reference` opcional y seguro.
 
-Los snapshots especializados son:
+Los registros normalizados quedan fijados así:
+
+```text
+StorageDevice
+  identifier: str
+  name: str
+  mount_point: str | None
+  media_type: str | None
+  total_bytes: int | None
+
+Accelerator
+  name: str
+  kind: str
+  memory_bytes: int | None
+  driver_version: str | None
+
+SoftwareProduct
+  name: str
+  version: str | None
+  publisher: str | None
+  install_location: str | None
+
+RuntimeObservation
+  name: str
+  path: str | None
+  version: str | None
+  architecture: str | None
+  available: bool
+  evidence: tuple[DiscoveryEvidence, ...]
+
+ResourceMetric
+  name: str
+  value: int | float | None
+  unit: str
+  available: bool
+  evidence: tuple[DiscoveryEvidence, ...]
+```
+
+Los snapshots especializados quedan fijados así:
+
+```text
+EnvironmentSnapshot
+  collected_at: aware datetime
+  os_name: str
+  os_version: str
+  architecture: str
+  hostname: str
+  locale: str | None
+  timezone: str | None
+  python_version: str
+  process_architecture: str
+  evidence: tuple[DiscoveryEvidence, ...]
+
+HardwareSnapshot
+  collected_at: aware datetime
+  manufacturer: str | None
+  model: str | None
+  cpu_name: str | None
+  physical_cores: int | None
+  logical_processors: int | None
+  memory_bytes: int | None
+  storage: tuple[StorageDevice, ...]
+  accelerators: tuple[Accelerator, ...]
+  firmware_version: str | None
+  network_interfaces: tuple[str, ...]
+  power_source: str | None
+  evidence: tuple[DiscoveryEvidence, ...]
+
+SoftwareSnapshot
+  collected_at: aware datetime
+  products: tuple[SoftwareProduct, ...]
+  evidence: tuple[DiscoveryEvidence, ...]
+
+RuntimeSnapshot
+  collected_at: aware datetime
+  runtimes: tuple[RuntimeObservation, ...]
+  evidence: tuple[DiscoveryEvidence, ...]
+
+ResourceSnapshot
+  collected_at: aware datetime
+  metrics: tuple[ResourceMetric, ...]
+  evidence: tuple[DiscoveryEvidence, ...]
+```
+
+`CollectionResult` queda fijado así:
+
+```text
+collector: str
+status: SUCCESS | PARTIAL | UNSUPPORTED | FAILED
+snapshot: EnvironmentSnapshot | HardwareSnapshot | SoftwareSnapshot | RuntimeSnapshot | ResourceSnapshot | None
+evidence: tuple[DiscoveryEvidence, ...]
+failure_code: str | None
+failure_message: str | None
+```
+
+`SUCCESS` exige snapshot y no admite fallo; `PARTIAL` exige snapshot y `failure_code`; `UNSUPPORTED` y `FAILED` no admiten snapshot y exigen `failure_code`.
+
+En forma resumida:
 
 - `EnvironmentSnapshot`: OS, versión, arquitectura, hostname, locale, timezone, Python y contexto del proceso.
 - `HardwareSnapshot`: fabricante, modelo, CPU, cores, memoria instalada, almacenamiento, GPU/aceleradores, firmware, red y energía cuando estén disponibles.
@@ -263,14 +383,14 @@ Se distingue software instalado de runtime invocable. Docker ausente, GPU parcia
 `Worker` contiene como mínimo:
 
 - `worker_id`;
-- `identity`;
+- `identity: IdentitySnapshot`;
 - `worker_type`;
 - `status`;
 - `trust_state`;
 - `health`;
 - referencias a inventario y recursos;
 - capability observations;
-- provenance.
+- `provenance: tuple[ProvenanceEntry, ...]`.
 
 El puerto `WorkerRegistry` expone:
 
@@ -315,19 +435,22 @@ Ejemplo: un Git invocable puede producir una observación `version_control` con 
 
 ## LocalRuntimeSnapshot
 
-El producto consolidado contiene:
+El producto consolidado queda fijado así:
 
-- system identity;
-- worker identity;
-- environment;
-- hardware;
-- software;
-- runtimes;
-- resources;
-- worker health;
-- trust;
-- capability observations;
-- evidence.
+```text
+system_identity: IdentitySnapshot
+worker: Worker
+environment: EnvironmentSnapshot
+hardware: HardwareSnapshot
+software: SoftwareSnapshot
+runtimes: RuntimeSnapshot
+resources: ResourceSnapshot
+security_context: SecurityContext
+health: HealthState
+capabilities: tuple[CapabilityObservation, ...]
+evidence: tuple[DiscoveryEvidence, ...]
+created_at: aware datetime
+```
 
 El snapshot es inmutable, autoconsistente y contiene nuevas marcas temporales en cada boot aunque reutilice las mismas identidades.
 

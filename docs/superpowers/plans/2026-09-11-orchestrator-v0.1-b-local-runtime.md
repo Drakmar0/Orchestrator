@@ -20,6 +20,7 @@
 - Discovery is read-only and platform dependencies stay behind adapters.
 - Host data is untrusted, bounded, normalized, validated, and linked to provenance.
 - Contracts and snapshots are immutable and reject unknown fields.
+- Every new V0.1-B contract is deeply immutable and prohibits `dict`, `list`, `set`, `object`, and `Any` field annotations.
 - Worker registration is idempotent across boots and tolerant of hardware changes.
 - Identity corruption fails closed and never regenerates automatically.
 - No secrets, complete environment dumps, personal files, arbitrary shell, elevation, PostgreSQL, Computer Use, autonomous execution, or plugin fabric.
@@ -28,216 +29,127 @@
 
 ---
 
-### Task 1: Local Runtime Domain Contracts
+### Task 1: Deeply Immutable Local Runtime Domain Contracts
 
 **Files:**
-- Create: `src/orchestrator/contracts/security.py`
-- Create: `src/orchestrator/contracts/discovery.py`
-- Create: `src/orchestrator/contracts/workers.py`
-- Create: `src/orchestrator/contracts/capabilities.py`
-- Create: `tests/contracts/test_local_runtime.py`
+- Create: src/orchestrator/contracts/security.py
+- Create: src/orchestrator/contracts/discovery.py
+- Create: src/orchestrator/contracts/workers.py
+- Create: src/orchestrator/contracts/capabilities.py
+- Create: src/orchestrator/contracts/runtime.py
+- Create: tests/contracts/test_local_runtime.py
 
 **Interfaces:**
-- Consumes: `ContractModel`, `Identity`, `HealthState`.
-- Produces: `TrustState`, `SecurityContext`, `DiscoveryEvidence`, all discovery snapshots, `Worker`, `WorkerType`, `WorkerStatus`, `CapabilityObservation`, `CapabilityState`, `LocalRuntimeSnapshot`.
+- Consumes: ContractModel, Identity, IdentityType, HealthState.
+- Produces every contract and exact field defined in the spec section "Contratos de discovery", plus TrustState, SecurityContext, CapabilityObservation, Worker, and LocalRuntimeSnapshot.
 
-- [ ] **Step 1: Prepare the worktree environment**
+- [ ] **Step 1: Verify the isolated environment**
 
-Run:
-
-```powershell
-py -3.14 -m venv .venv
+~~~powershell
+if (-not (Test-Path .venv\Scripts\python.exe)) { py -3.14 -m venv .venv }
 .\.venv\Scripts\python.exe -m pip install -e ".[dev]"
-.\.venv\Scripts\python.exe -m pytest -q
-```
+.\.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider
+~~~
 
-Expected: `49 passed` before adding V0.1-B code.
+Expected: 49 passed before adding V0.1-B code.
 
-- [ ] **Step 2: Write contract tests first**
+- [ ] **Step 2: Write all Task 1 tests before production code**
 
-Create tests that instantiate the final public contracts and assert their invariants:
+Create tests/contracts/test_local_runtime.py and construct every record, snapshot, Worker, SecurityContext, CollectionResult, and LocalRuntimeSnapshot. Tests must prove:
 
-```python
-from datetime import datetime, timezone
-from uuid import uuid4
+- identity_to_snapshot() preserves identity fields, copies sorted scalar provenance, and rejects mutable legacy provenance;
+- CapabilityState contains only OBSERVED, UNAVAILABLE, DEGRADED, and UNSUPPORTED;
+- CollectionResult enforces every SUCCESS, PARTIAL, UNSUPPORTED, and FAILED invariant;
+- every timestamp rejects naive datetime;
+- confidence is 0..1 and sizes/counts are non-negative;
+- system and Worker identities differ;
+- complete snapshots reject reassignment;
+- the complete value graph contains no dict, list, or set;
+- field annotations contain no Any, object, dict, list, or set.
 
-import pytest
-from pydantic import ValidationError
+Use this architecture test:
 
-from orchestrator.contracts.capabilities import CapabilityObservation, CapabilityState
-from orchestrator.contracts.discovery import DiscoveryEvidence, EnvironmentSnapshot
-from orchestrator.contracts.identity import Identity, IdentityType
-from orchestrator.contracts.security import SecurityContext, TrustState
-from orchestrator.contracts.system import HealthState
-from orchestrator.contracts.workers import Worker, WorkerStatus, WorkerType
+~~~python
+from typing import Any, get_args, get_origin
+from pydantic import BaseModel
 
-
-def evidence() -> DiscoveryEvidence:
-    return DiscoveryEvidence(
-        source="platform.system",
-        collector="environment",
-        timestamp=datetime.now(timezone.utc),
-        method="stdlib",
-        confidence=1.0,
-        normalized_value="Windows",
-    )
-
-
-def test_local_runtime_contracts_are_immutable_and_distinguish_identity() -> None:
-    system_id = uuid4()
-    worker_identity = Identity(
-        identity_type=IdentityType.WORKER,
-        name="Worker-001",
-        owner=str(system_id),
-        origin="local",
-        trust_level=50,
-        status="ACTIVE",
-        provenance={"source": "worker_registry"},
-    )
-    worker = Worker(
-        worker_id=uuid4(),
-        system_identity_id=system_id,
-        identity=worker_identity,
-        worker_type=WorkerType.LOCAL_MACHINE,
-        status=WorkerStatus.ACTIVE,
-        trust_state=TrustState.UNVERIFIED,
-        health=HealthState.HEALTHY,
-        fingerprint="sha256:abc",
-        inventory_reference="snapshot:inventory",
-        resources_reference="snapshot:resources",
-        capability_observations=(),
-        observed_at=datetime.now(timezone.utc),
-        provenance={"source": "worker_registry"},
-    )
-    assert worker.identity.identity_id != worker.system_identity_id
-    with pytest.raises(ValidationError):
-        worker.status = WorkerStatus.LOCKED
+FORBIDDEN_ANNOTATIONS = {Any, object, dict, list, set}
+V01B_MODELS = (
+    ProvenanceEntry, IdentitySnapshot, SecurityContext, DiscoveryEvidence,
+    StorageDevice, Accelerator, SoftwareProduct, RuntimeObservation,
+    ResourceMetric, EnvironmentSnapshot, HardwareSnapshot, SoftwareSnapshot,
+    RuntimeSnapshot, ResourceSnapshot, CollectionResult,
+    CapabilityObservation, Worker, LocalRuntimeSnapshot,
+)
 
 
-def test_capability_state_cannot_express_authorization() -> None:
-    assert set(CapabilityState) == {
-        CapabilityState.OBSERVED,
-        CapabilityState.UNAVAILABLE,
-        CapabilityState.DEGRADED,
-        CapabilityState.UNSUPPORTED,
-    }
+def assert_annotation_is_deeply_immutable(annotation: object) -> None:
+    origin = get_origin(annotation)
+    assert annotation not in FORBIDDEN_ANNOTATIONS
+    assert origin not in FORBIDDEN_ANNOTATIONS
+    for argument in get_args(annotation):
+        if argument is not type(None):
+            assert_annotation_is_deeply_immutable(argument)
 
 
-def test_evidence_requires_aware_time_and_bounded_confidence() -> None:
-    with pytest.raises(ValidationError):
-        DiscoveryEvidence(
-            source="test",
-            collector="test",
-            timestamp=datetime.now(),
-            method="fake",
-            confidence=1.1,
-            normalized_value="value",
-        )
-```
+def assert_value_is_deeply_immutable(value: object) -> None:
+    assert not isinstance(value, (dict, list, set))
+    if isinstance(value, BaseModel):
+        for field_name in type(value).model_fields:
+            assert_value_is_deeply_immutable(getattr(value, field_name))
+    elif isinstance(value, tuple):
+        for item in value:
+            assert_value_is_deeply_immutable(item)
+~~~
 
 - [ ] **Step 3: Run RED**
 
-Run:
+~~~powershell
+.\.venv\Scripts\python.exe -m pytest tests\contracts\test_local_runtime.py -v -p no:cacheprovider
+~~~
 
-```powershell
-.\.venv\Scripts\python.exe -m pytest tests\contracts\test_local_runtime.py -v
-```
+Expected: collection fails only because the five new contract modules do not exist.
 
-Expected: collection fails because the V0.1-B contract modules do not exist.
+- [ ] **Step 4: Implement security.py minimally**
 
-- [ ] **Step 4: Add minimal immutable contracts**
+Define ScalarValue as str | int | float | bool | None. Define immutable ProvenanceEntry, IdentitySnapshot, TrustState, and SecurityContext exactly as the spec. Implement identity_to_snapshot(identity: Identity) by sorting legacy provenance, accepting only exact scalar types or None, copying entries to a tuple, and raising ValueError for mutable or open values. Keep Identity, Event, and ContractModel unchanged.
 
-Use `StrEnum`, aware-datetime validators, tuples instead of mutable collections, and `Field(ge=0, le=1)` for evidence confidence. Define these exact public shapes:
+- [ ] **Step 5: Implement discovery.py minimally**
 
-```python
-class TrustState(StrEnum):
-    UNVERIFIED = "UNVERIFIED"
-    VERIFIED = "VERIFIED"
-    DEGRADED = "DEGRADED"
-    REVOKED = "REVOKED"
+Define DiscoveryEvidence, StorageDevice, Accelerator, SoftwareProduct, RuntimeObservation, ResourceMetric, EnvironmentSnapshot, HardwareSnapshot, SoftwareSnapshot, RuntimeSnapshot, ResourceSnapshot, CollectionStatus, and CollectionResult with the exact fields and types in the spec. Use tuples for every collection. Add require_aware_datetime() for timestamp and collected_at. Add a model validator enforcing all four CollectionResult invariants.
 
+- [ ] **Step 6: Implement capabilities.py, workers.py, and runtime.py minimally**
 
-class SecurityContext(ContractModel):
-    trust_state: TrustState
-    identity_integrity: bool
-    provenance: dict[str, object]
+Define CapabilityState and CapabilityObservation. Define WorkerType, WorkerStatus, and Worker using IdentitySnapshot and tuple provenance. Define LocalRuntimeSnapshot with the exact spec fields. Validate observed_at and created_at with require_aware_datetime(). Do not add exports or behavior outside Task 1.
 
+- [ ] **Step 7: Run GREEN**
 
-class DiscoveryEvidence(ContractModel):
-    source: str
-    collector: str
-    timestamp: datetime
-    method: str
-    confidence: float = Field(ge=0.0, le=1.0)
-    normalized_value: object
-    raw_reference: str | None = None
-```
+~~~powershell
+.\.venv\Scripts\python.exe -m pytest tests\contracts\test_local_runtime.py -v -p no:cacheprovider
+~~~
 
-Define normalized records `StorageDevice`, `Accelerator`, `SoftwareProduct`, and `RuntimeObservation`. Define `EnvironmentSnapshot`, `HardwareSnapshot`, `SoftwareSnapshot`, `RuntimeSnapshot`, and `ResourceSnapshot`, each with `collected_at` and `evidence: tuple[DiscoveryEvidence, ...]`. Define:
+Expected: all Task 1 tests pass.
 
-```python
-class CapabilityState(StrEnum):
-    OBSERVED = "OBSERVED"
-    UNAVAILABLE = "UNAVAILABLE"
-    DEGRADED = "DEGRADED"
-    UNSUPPORTED = "UNSUPPORTED"
+- [ ] **Step 8: Refactor without changing behavior**
 
+Remove duplication, sort imports, and keep contracts-only dependency direction. The architecture test must inspect model annotations recursively and a complete runtime snapshot value graph.
 
-class CapabilityObservation(ContractModel):
-    capability: str
-    state: CapabilityState
-    observed_at: datetime
-    evidence: tuple[DiscoveryEvidence, ...]
+- [ ] **Step 9: Verify after refactor**
 
+~~~powershell
+.\.venv\Scripts\python.exe -m pytest tests\contracts\test_local_runtime.py -v -p no:cacheprovider
+.\.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider
+git diff --check
+~~~
 
-class WorkerType(StrEnum):
-    LOCAL_MACHINE = "LOCAL_MACHINE"
+- [ ] **Step 10: Commit with fresh evidence**
 
-
-class WorkerStatus(StrEnum):
-    ACTIVE = "ACTIVE"
-    DEGRADED = "DEGRADED"
-    LOCKED = "LOCKED"
-
-
-class Worker(ContractModel):
-    worker_id: UUID
-    system_identity_id: UUID
-    identity: Identity
-    worker_type: WorkerType
-    status: WorkerStatus
-    trust_state: TrustState
-    health: HealthState
-    fingerprint: str
-    inventory_reference: str
-    resources_reference: str
-    capability_observations: tuple[CapabilityObservation, ...]
-    observed_at: datetime
-    provenance: dict[str, object]
-```
-
-Define `LocalRuntimeSnapshot` with system identity, Worker, all five discovery snapshots, `SecurityContext`, health, capabilities, evidence, and `created_at`.
-
-- [ ] **Step 5: Run GREEN and regression suite**
-
-Run:
-
-```powershell
-.\.venv\Scripts\python.exe -m pytest tests\contracts\test_local_runtime.py -v
-.\.venv\Scripts\python.exe -m pytest -q
-```
-
-Expected: contract tests pass and all prior tests remain green.
-
-- [ ] **Step 6: Commit**
-
-```powershell
-git add src/orchestrator/contracts tests/contracts/test_local_runtime.py
+~~~powershell
+git add src/orchestrator/contracts/security.py src/orchestrator/contracts/discovery.py src/orchestrator/contracts/workers.py src/orchestrator/contracts/capabilities.py src/orchestrator/contracts/runtime.py tests/contracts/test_local_runtime.py
 git diff --cached --check
-git commit -m "feat: define local runtime contracts"
-```
-
----
+.\.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider
+git commit -m "feat: define immutable local runtime contracts"
+~~~
 
 ### Task 2: Typed Configuration Loading
 
