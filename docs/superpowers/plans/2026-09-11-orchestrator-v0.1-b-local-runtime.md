@@ -643,6 +643,7 @@ git commit -m "feat: discover Windows software and resources"
 ### Task 9: Idempotent Worker Registry and Continuity
 
 **Files:**
+- Modify: `src/orchestrator/contracts/workers.py`
 - Create: `src/orchestrator/workers/__init__.py`
 - Create: `src/orchestrator/workers/registry.py`
 - Create: `src/orchestrator/infrastructure/persistence/workers.py`
@@ -694,6 +695,18 @@ def test_hardware_change_updates_observation_without_new_worker(
     assert changed.observed_at > original.observed_at
 ```
 
+Also assert that first enrollment creates a distinct persistent Worker
+identity, starts with `TrustState.UNVERIFIED`, trust level 25,
+`HealthState.DEGRADED`, optional snapshot references set to `None`, empty
+capability observations, and immutable local-enrollment provenance. A repeated
+registration updates `display_name`, fingerprint, and `observed_at` while
+preserving both IDs and never elevating trust.
+
+Write list/get and `update_observation()` tests. The update must reject changes
+to `worker_id`, `system_identity_id`, or `Worker.identity.identity_id`. A
+persisted collection containing multiple Workers for one `system_identity_id`
+must raise `WorkerContinuityError` without choosing or repairing a record.
+
 - [ ] **Step 2: Run RED**
 
 ```powershell
@@ -718,6 +731,19 @@ class WorkerRegistry(Protocol):
 ```
 
 Use `system_identity_id` as the local continuity key. Reject files containing multiple Workers for the same system identity. Preserve `worker_id` and nested Worker `Identity.identity_id` on update. Sort persisted Workers by UUID text for deterministic output.
+
+Keep `register()` limited to enrollment and continuity. It does not receive or
+calculate runtime observation data. On first enrollment, derive the Worker
+identity owner and origin from the system identity, initialize trust as
+`UNVERIFIED` with level 25, health as `DEGRADED`, snapshot references as `None`,
+capability observations as empty, and provenance as immutable local-enrollment
+data. On later registrations, update only display name, fingerprint, and
+observation time while preserving IDs and trust. `LocalRuntime` supplies the
+fully observed Worker later through `update_observation()`.
+
+Change `Worker.inventory_reference` and `Worker.resources_reference` to
+`str | None`, since no real snapshot exists during enrollment. Do not use a
+placeholder reference and do not introduce a new health enum value.
 
 - [ ] **Step 4: Run GREEN, suite, and commit**
 

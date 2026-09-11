@@ -388,7 +388,8 @@ Se distingue software instalado de runtime invocable. Docker ausente, GPU parcia
 - `status`;
 - `trust_state`;
 - `health`;
-- referencias a inventario y recursos;
+- referencias opcionales a inventario y recursos, ausentes hasta que el runtime
+  disponga de snapshots reales;
 - capability observations;
 - `provenance: tuple[ProvenanceEntry, ...]`.
 
@@ -401,6 +402,30 @@ El puerto `WorkerRegistry` expone:
 - `resolve_local_worker()`.
 
 El adaptador local persiste de forma atómica y preserva IDs existentes. Registrar dos veces la misma instalación devuelve el mismo Worker y no crea duplicados. Resultados duplicados de discovery se consolidan de forma determinista.
+
+`register()` se limita al enrollment inicial, la resolución de continuidad y
+la persistencia de una identidad estable del Worker. No recibe ni calcula
+trust, health, snapshots o capability observations. En la primera inscripción
+crea `worker_id` y una `IdentitySnapshot` separada de tipo `WORKER`, con nombre
+igual a `display_name`, owner y origin derivados de la identidad del sistema,
+trust inicial `UNVERIFIED` con nivel 25, health `DEGRADED`, referencias de
+inventario y recursos `None`, capability observations vacías y provenance
+inmutable de enrollment local.
+
+Un registro posterior se resuelve por `system_identity_id`, preserva
+`worker_id` y `Worker.identity.identity_id`, y actualiza `display_name`,
+fingerprint y `observed_at`. `register()` nunca eleva trust automáticamente.
+`LocalRuntime` calcula posteriormente trust, health, capabilities y referencias
+de snapshots, y entrega el Worker completo mediante `update_observation()`.
+
+`update_observation()` rechaza cambios de `worker_id`, `system_identity_id` o
+`Worker.identity.identity_id`. Un archivo persistido con más de un Worker para
+el mismo `system_identity_id` falla con `WorkerContinuityError`; el adaptador no
+elige ni repara uno silenciosamente. La colección se serializa ordenada por el
+texto de `worker_id` mediante `AtomicJsonStore`.
+
+Enrollment, observación, evaluación de trust y evaluación de health son etapas
+separadas.
 
 ## Worker Health
 
