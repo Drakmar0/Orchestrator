@@ -38,8 +38,8 @@ class Worker(ContractModel):
     trust_state: TrustState
     health: HealthState
     fingerprint: str
-    inventory_reference: str
-    resources_reference: str
+    inventory_reference: str | None
+    resources_reference: str | None
     capability_observations: tuple[CapabilityObservation, ...]
     observed_at: datetime
     provenance: tuple[ProvenanceEntry, ...]
