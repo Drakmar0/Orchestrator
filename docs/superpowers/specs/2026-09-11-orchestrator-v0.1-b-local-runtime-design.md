@@ -1,0 +1,483 @@
+# Orchestrator V0.1-B Local Runtime Design
+
+## Estado
+
+Diseño aprobado para convertir la fundación V0.1-A en un runtime local capaz de identificar, observar y registrar la máquina anfitriona como un Worker persistente. Esta fase parte de `c8f110e` y no habilita `READY`.
+
+## Objetivo
+
+Construir un Local Runtime que:
+
+1. cargue configuración tipada y validada;
+2. cree o recupere una identidad persistente del sistema;
+3. establezca una base de seguridad e integridad;
+4. descubra el entorno, hardware, software, runtimes y recursos locales;
+5. registre un Worker local persistente e idempotente;
+6. derive salud y observaciones de capacidades con evidencia;
+7. produzca un snapshot inmutable y eventos correlacionados;
+8. demuestre continuidad mediante dos arranques y fallos inyectados.
+
+## Resultado permitido
+
+Al terminar V0.1-B el sistema podrá quedar en uno de estos estados:
+
+- `INITIALIZING`
+- `DEGRADED`
+- `FAILED`
+- `LOCKED`
+
+`READY` permanece prohibido. El READY Gate pertenece a V0.1-C y exige verificación integrada, persistencia operacional, cualificación y autorización de capacidades.
+
+## Principios invariantes
+
+- La identidad del sistema y la identidad del Worker son distintas.
+- La identidad lógica no depende de componentes físicos mutables.
+- Un fingerprint es evidencia de continuidad, no identidad primaria.
+- Descubrir una capacidad no la cualifica ni la autoriza.
+- Trust no equivale a authorization.
+- Un Worker no puede declararse confiable ni autorizado.
+- Discovery es de solo lectura.
+- Todo dato del host se trata como entrada no confiable.
+- Todo hallazgo relevante conserva provenance y evidencia.
+- Los snapshots son inmutables.
+- El registro local del Worker es idempotente.
+- Los fallos nunca se convierten silenciosamente en éxito.
+- Los fallos parciales degradan cuando el runtime todavía es utilizable.
+- La corrupción de identidad se maneja fail-closed y nunca regenera identidades automáticamente.
+- Las dependencias de Windows quedan detrás de contratos y adaptadores.
+- V0.1-B no incorpora ejecución general de herramientas, Computer Use ni autonomía.
+
+## Frontera arquitectónica
+
+V0.1-B usa contratos de dominio y puertos estables, con adaptadores locales para persistencia y Windows:
+
+```text
+V0.1-A Foundation Kernel
+        |
+        v
+Configuration -> System Identity -> Security Context
+                                      |
+                                      v
+Discovery interfaces -> Windows collectors -> Evidence
+                                      |
+                                      v
+Worker Registry -> Worker Health -> Capability Observations
+                                      |
+                                      v
+                         LocalRuntimeSnapshot
+                                      |
+                                      v
+                         V0.1-C Operational Core
+```
+
+El flujo de datos es:
+
+```text
+collect -> normalize -> validate -> attach evidence -> snapshot
+```
+
+Ninguna salida cruda de shell entra directamente al dominio.
+
+## Configuración
+
+La precedencia es determinista:
+
+```text
+defaults
+-> configuration file
+-> allowlisted environment overrides
+-> controlled runtime overrides
+```
+
+La configuración se divide en:
+
+- `SystemConfig`: nombre lógico, propietario y versión de esquema.
+- `DiscoveryConfig`: collectors habilitados, timeout y límites de salida.
+- `SecurityConfig`: política de integridad y reacción ante inconsistencia.
+- `WorkerConfig`: nombre visible y tipo del Worker local.
+- `RuntimeConfig`: composición de las secciones y directorio de estado.
+
+La implementación inicial usa JSON para el archivo de configuración y para el estado local. El formato queda detrás de loaders y repositories para poder sustituirlo en V0.1-C. Los nombres de variables de entorno aceptados son explícitos; no se copia ni registra el entorno completo. Los secretos no forman parte de estos modelos.
+
+Errores de sintaxis, tipos, campos desconocidos o valores críticos inválidos detienen la carga. La configuración efectiva es inmutable después de validarse.
+
+## Identidad persistente del sistema
+
+`Identity` de V0.1-A sigue siendo el contrato genérico. V0.1-B añade semántica de identidad persistente sin reemplazarlo.
+
+Primer arranque:
+
+```text
+generate system_id -> validate -> persist atomically -> emit created
+```
+
+Arranques posteriores:
+
+```text
+load -> validate schema -> validate integrity -> reuse system_id -> emit loaded
+```
+
+El registro persistido contiene versión de esquema, payload validado y un digest de integridad. El digest detecta corrupción accidental; no se presenta como prueba contra un atacante con acceso al mismo almacenamiento. La protección criptográfica respaldada por el sistema operativo queda preparada como evolución futura.
+
+Ante un registro ausente se crea una identidad. Ante un registro existente corrupto, inconsistente o con versión no soportada:
+
+- no se sobrescribe;
+- no se genera otra identidad;
+- se conserva evidencia del fallo sin incluir contenido sensible;
+- el runtime pasa a `LOCKED` o `FAILED` según la clasificación configurada.
+
+## Identidad y continuidad del Worker
+
+El Worker local es una entidad distinta del sistema Orchestrator:
+
+```text
+system_identity.identity_id != worker.identity.identity_id
+```
+
+El primer Worker tendrá:
+
+- `worker_type = LOCAL_MACHINE`;
+- nombre visible `Worker-001` por defecto;
+- `worker_id` persistente como identidad técnica;
+- referencia a la identidad persistente del sistema que lo administra;
+- trust, health, observaciones y provenance propios.
+
+`Worker-001` es una etiqueta configurable, no una clave primaria.
+
+El fingerprint del dispositivo usa señales normalizadas y relativamente estables disponibles mediante collectors. Se almacena como evidencia de continuidad. Cambios de RAM, almacenamiento, GPU o periféricos crean nuevas observaciones y no producen automáticamente otro Worker. Una discrepancia importante reduce trust o bloquea continuidad según evidencia; nunca cambia por sí sola el `worker_id`.
+
+## Trust y autorización
+
+El modelo separa:
+
+```text
+Identity -> quién es
+Evidence -> cómo se observó
+Trust -> confianza en identidad y evidencia
+Authorization -> acciones permitidas
+```
+
+Estados de trust:
+
+- `UNVERIFIED`
+- `VERIFIED`
+- `DEGRADED`
+- `REVOKED`
+
+El `trust_level` numérico existente se mantiene por compatibilidad y lo determina el sistema a partir de evidencia. El Worker no lo suministra como afirmación propia.
+
+V0.1-B no crea autorizaciones. Ningún contrato de capability observation incluye estados `AUTHORIZED` o `EXECUTED`.
+
+## Security Foundation
+
+La base de seguridad cubre:
+
+- validación e integridad de identidad;
+- persistencia local atómica;
+- separación de secretos;
+- clasificación conservadora de trust;
+- entradas locales tratadas como no confiables;
+- fail-closed ante corrupción;
+- ausencia de escalación implícita;
+- provenance de decisiones de seguridad.
+
+No se guardan secretos en Git, configuración versionada, logs, eventos o snapshots. V0.1-B no implementa PKI, TPM, Secure Boot, attestation remota ni un motor de reputación.
+
+## Contratos de discovery
+
+Todos los contratos heredan de `ContractModel`, por lo que son inmutables y rechazan campos desconocidos.
+
+`DiscoveryEvidence` incluye:
+
+- `source`;
+- `collector`;
+- `timestamp` con zona horaria;
+- `method`;
+- `confidence` acotada;
+- `normalized_value`;
+- `raw_reference` opcional y seguro.
+
+Los snapshots especializados son:
+
+- `EnvironmentSnapshot`: OS, versión, arquitectura, hostname, locale, timezone, Python y contexto del proceso.
+- `HardwareSnapshot`: fabricante, modelo, CPU, cores, memoria instalada, almacenamiento, GPU/aceleradores, firmware, red y energía cuando estén disponibles.
+- `SoftwareSnapshot`: software relevante instalado.
+- `RuntimeSnapshot`: ejecutables utilizables con path, versión, arquitectura, disponibilidad y evidencia de invocación.
+- `ResourceSnapshot`: carga o disponibilidad actual de CPU, RAM, disco, energía y GPU cuando sea observable.
+
+Inventario y recursos permanecen separados:
+
+```text
+HardwareSnapshot = qué tiene la máquina
+ResourceSnapshot = qué puede ofrecer ahora
+```
+
+El inventario cambia lentamente; los recursos pueden refrescarse sin repetir todo el discovery.
+
+## Collectors y adaptadores
+
+El núcleo consume interfaces de collectors. La primera familia concreta es Windows:
+
+- `WindowsEnvironmentCollector`;
+- `WindowsHardwareCollector`;
+- `WindowsSoftwareCollector`;
+- `WindowsRuntimeCollector`;
+- `WindowsResourceCollector`.
+
+El X13 y sus componentes se descubren por mecanismos generales. No existe código condicional para un modelo concreto de PC, CPU o GPU.
+
+Cada collector devuelve un resultado normalizado con evidencia o un fallo clasificado. Las condiciones no soportadas y las ausencias esperadas no son automáticamente errores críticos.
+
+## DiscoveryCommandRunner
+
+Los collectors que necesiten procesos externos usan un runner restringido:
+
+- comandos allowlisted por identificador, no por texto libre;
+- argumentos construidos como secuencia, sin `shell=True`;
+- operaciones de solo lectura;
+- sin elevación;
+- timeout obligatorio;
+- stdout y stderr capturados por separado;
+- salida acotada antes de decodificar y normalizar;
+- código de salida y duración incluidos en evidencia segura;
+- ninguna API acepta una cadena de shell arbitraria.
+
+El runner no es el Execution Fabric y no puede instalar, borrar, configurar ni ejecutar herramientas generales.
+
+## Software y runtimes
+
+V0.1-B busca inicialmente:
+
+- Python;
+- Git;
+- Node.js;
+- npm;
+- PowerShell;
+- VS Code;
+- Docker.
+
+Se distingue software instalado de runtime invocable. Docker ausente, GPU parcial u otra herramienta opcional no hacen fallar el runtime completo.
+
+## Worker y registro
+
+`Worker` contiene como mínimo:
+
+- `worker_id`;
+- `identity`;
+- `worker_type`;
+- `status`;
+- `trust_state`;
+- `health`;
+- referencias a inventario y recursos;
+- capability observations;
+- provenance.
+
+El puerto `WorkerRegistry` expone:
+
+- `register()`;
+- `get()`;
+- `list()`;
+- `update_observation()`;
+- `resolve_local_worker()`.
+
+El adaptador local persiste de forma atómica y preserva IDs existentes. Registrar dos veces la misma instalación devuelve el mismo Worker y no crea duplicados. Resultados duplicados de discovery se consolidan de forma determinista.
+
+## Worker Health
+
+La salud reutiliza `HealthRegistry` y `HealthState` de V0.1-A. Considera:
+
+- identidad;
+- seguridad;
+- environment discovery;
+- hardware discovery;
+- runtime discovery;
+- recursos;
+- collectors.
+
+Una ausencia opcional puede producir `WARNING`; un resultado parcial relevante puede producir `DEGRADED`; una identidad corrupta o una violación de seguridad produce `CRITICAL` y bloquea o falla el runtime.
+
+## Capability Discovery
+
+Los hechos descubiertos se transforman en candidatos observados:
+
+```text
+normalized fact -> capability candidate -> capability observation
+```
+
+Estados permitidos:
+
+- `OBSERVED`
+- `UNAVAILABLE`
+- `DEGRADED`
+- `UNSUPPORTED`
+
+Ejemplo: un Git invocable puede producir una observación `version_control` con evidencia. Una observación no prueba cualificación general y no concede autorización. La cualificación formal pertenece principalmente a V0.1-C.
+
+## LocalRuntimeSnapshot
+
+El producto consolidado contiene:
+
+- system identity;
+- worker identity;
+- environment;
+- hardware;
+- software;
+- runtimes;
+- resources;
+- worker health;
+- trust;
+- capability observations;
+- evidence.
+
+El snapshot es inmutable, autoconsistente y contiene nuevas marcas temporales en cada boot aunque reutilice las mismas identidades.
+
+## Bootstrap integrado
+
+V0.1-B extiende `FoundationRuntime` mediante componentes y servicios explícitos sin romper el comportamiento probado de V0.1-A:
+
+```text
+CREATED
+-> INITIALIZING
+-> configuration
+-> system identity
+-> security foundation
+-> environment discovery
+-> hardware/software/runtime/resources
+-> worker continuity or enrollment
+-> worker health
+-> capability discovery
+-> local runtime initialized
+```
+
+Eventos mínimos:
+
+- `system.identity.created`;
+- `system.identity.loaded`;
+- `system.identity.invalid`;
+- `security.context.initialized`;
+- `security.integrity.failed`;
+- `discovery.started`;
+- `discovery.collector.completed`;
+- `discovery.collector.failed`;
+- `discovery.completed`;
+- `worker.enrollment.started`;
+- `worker.registered`;
+- `worker.continuity.verified`;
+- `worker.continuity.failed`;
+- `worker.health.updated`;
+- `capability.observed`;
+- `runtime.local.initialized`;
+- `runtime.local.degraded`;
+- `runtime.local.failed`.
+
+Todos preservan `correlation_id`, encadenan `causation_id` y contienen provenance. Un fallo de entrega no puede quedar clasificado como éxito.
+
+## Clasificación de fallos
+
+Categorías:
+
+- condición esperada no soportada;
+- ausencia opcional;
+- fallo recuperable de collector;
+- discovery parcial;
+- fallo de integridad de identidad;
+- fallo de seguridad;
+- fallo fatal del runtime.
+
+Política:
+
+```text
+recover when safe
+degrade when partial
+fail when unusable
+lock when identity, trust or security is compromised
+```
+
+Los fallos y sus evidencias son deterministas y observables. Las excepciones no incluyen dumps de entorno, payloads arbitrarios ni secretos.
+
+## Privacidad y límites de entrada
+
+Discovery observa propiedades técnicas de la máquina. No recorre ni inspecciona:
+
+- documentos, fotos o contenido personal;
+- navegadores, cookies o historiales;
+- portapapeles;
+- contraseñas, credenciales o claves privadas;
+- contenido del usuario.
+
+Se validan longitudes, tipos, encoding, formatos, colecciones, paths, versiones y salida de comandos. Todos los datos variables del host tienen límites explícitos.
+
+## Estrategia de verificación
+
+### Pruebas unitarias
+
+- precedencia y validación de configuración;
+- contratos inmutables;
+- persistencia y carga de identidad;
+- detección de corrupción sin regeneración;
+- separación system/worker identity;
+- normalización y provenance de collectors;
+- runner allowlisted, timeout y salida acotada;
+- registro idempotente;
+- tolerancia a cambios de hardware;
+- agregación de health;
+- derivación de capability observations;
+- ausencia de autorización implícita;
+- prohibición de `READY`.
+
+### Two-Boot Test
+
+Boot 1 debe crear identidades, descubrir, registrar y producir snapshot. Boot 2, usando el mismo directorio de estado, debe demostrar:
+
+- mismo `system_id`;
+- mismo `worker_id`;
+- nuevas marcas temporales de observación;
+- continuidad verificada;
+- ningún Worker duplicado.
+
+### Failure Injection
+
+Se prueban como mínimo:
+
+- timeout de collector;
+- PowerShell no disponible;
+- Docker ausente;
+- información GPU parcial;
+- identidad corrupta;
+- configuración inválida;
+- fallo del resource collector;
+- resultado de discovery duplicado;
+- fallo parcial de entrega de eventos.
+
+### Integración Windows
+
+Una prueba marcada para Windows ejecuta collectors reales de solo lectura y comprueba que el resultado sea validable, que tenga evidence y que ausencias opcionales no se conviertan en éxito falso ni fallo fatal.
+
+## Fuera de alcance
+
+- PostgreSQL y migraciones;
+- capability qualification completa;
+- authorization y políticas de ejecución;
+- Execution Fabric;
+- ejecución autónoma o general de comandos;
+- Computer Use;
+- Workers remotos;
+- plugin system dinámico;
+- PKI, TPM y attestation;
+- métricas o scheduler continuo;
+- estado `READY`.
+
+## Puerta de cierre V0.1-B
+
+V0.1-B se cierra únicamente cuando:
+
+- todas las pruebas unitarias e integración pasan;
+- el Two-Boot Test demuestra continuidad;
+- la matriz mínima de failure injection está cubierta;
+- system identity y worker identity son persistentes y distintas;
+- el registro es idempotente;
+- cada snapshot es inmutable y conserva provenance;
+- capacidades quedan solo observadas;
+- ningún camino alcanza `READY`;
+- el runtime clasifica fallos como `DEGRADED`, `FAILED` o `LOCKED` según corresponda;
+- el árbol Git está limpio tras los commits.
