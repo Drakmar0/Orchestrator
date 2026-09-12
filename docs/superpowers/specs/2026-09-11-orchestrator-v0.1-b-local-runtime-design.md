@@ -317,6 +317,45 @@ failure_message: str | None
 
 `SUCCESS` exige snapshot y no admite fallo; `PARTIAL` exige snapshot y `failure_code`; `UNSUPPORTED` y `FAILED` no admiten snapshot y exigen `failure_code`.
 
+`CollectionResult` representa exclusivamente el resultado individual producido
+por un collector. Sus invariantes permanecen intactos. La interpretación de uno
+o más resultados con la misma identidad lógica usa un contrato distinto:
+
+```text
+CollectionDiagnosticCode
+  DUPLICATE_EQUIVALENT
+  CONFLICTING_PAYLOADS
+  MIXED_STATUSES
+
+ConsolidatedCollectionResult
+  collector: str
+  status: SUCCESS | PARTIAL | UNSUPPORTED | FAILED
+  snapshot: EnvironmentSnapshot | HardwareSnapshot | SoftwareSnapshot | RuntimeSnapshot | ResourceSnapshot | None
+  evidence: tuple[DiscoveryEvidence, ...]
+  diagnostics: tuple[CollectionDiagnosticCode, ...]
+```
+
+`ConsolidatedCollectionResult` es profundamente inmutable. A diferencia del
+resultado individual, su estado `PARTIAL` puede tener `snapshot=None` cuando
+existe un conflicto que impide seleccionar legítimamente un payload.
+
+`consolidate_collection_results()` es una función pública, pura, determinista y
+sin efectos laterales. Agrupa por `collector`, devuelve resultados ordenados por
+ese nombre y produce la misma salida para cualquier permutación de las mismas
+entradas. Los duplicados equivalentes conservan status y snapshot, unen evidence
+distinta y añaden `DUPLICATE_EQUIVALENT` sin degradar por la duplicación. Dos
+snapshots `SUCCESS` incompatibles producen `PARTIAL`, descartan el snapshot y
+añaden `CONFLICTING_PAYLOADS`. La mezcla de `SUCCESS` con estados no exitosos
+produce `PARTIAL` y `MIXED_STATUSES`; conserva el único snapshot exitoso sólo si
+no compite con otro snapshot exitoso incompatible.
+
+Cuando no existe `SUCCESS`, la precedencia conservadora es `FAILED > PARTIAL >
+UNSUPPORTED`. Sólo se conserva un snapshot si todos los resultados que aportan
+snapshot son equivalentes. No se mezclan payloads estructurados genéricamente.
+Evidence se deduplica únicamente por igualdad exacta y se ordena mediante una
+clave canónica independiente del orden de entrada. Los diagnósticos se ordenan
+determinísticamente por su valor.
+
 En forma resumida:
 
 - `EnvironmentSnapshot`: OS, versión, arquitectura, hostname, locale, timezone, Python y contexto del proceso.
@@ -440,6 +479,22 @@ La salud reutiliza `HealthRegistry` y `HealthState` de V0.1-A. Considera:
 - collectors.
 
 Una ausencia opcional puede producir `WARNING`; un resultado parcial relevante puede producir `DEGRADED`; una identidad corrupta o una violación de seguridad produce `CRITICAL` y bloquea o falla el runtime.
+
+En V0.1-B los únicos collectors clasificados para health son los cinco
+requeridos: `environment`, `hardware`, `software`, `runtime` y `resources`. No
+existen `CollectionResult` opcionales. Cada collector requerido se evalúa después
+de consolidar: `SUCCESS` produce `HEALTHY`; cualquier otro estado efectivo o su
+ausencia produce `DEGRADED`.
+
+Los collectors desconocidos también se consolidan y permanecen en la salida
+auditable de `consolidate_collection_results()`, pero no crean `HealthCheck` ni
+participan en el estado agregado. No se interpretan automáticamente como
+opcionales. `identity`, `security` y `docker` son nombres reservados de health y
+ningún `CollectionResult` puede crearlos, reemplazarlos o sobrescribirlos.
+
+Docker es un componente opcional de runtime derivado únicamente de
+`RuntimeSnapshot`: disponible produce `HEALTHY`; ausente o no disponible produce
+`WARNING`. No es un collector opcional y su ausencia no degrada al Worker.
 
 ## Capability Discovery
 

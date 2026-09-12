@@ -760,19 +760,46 @@ git commit -m "feat: register persistent local worker"
 ### Task 10: Worker Health and Capability Observations
 
 **Files:**
+- Modify: `pyproject.toml`
+- Modify: `src/orchestrator/contracts/discovery.py`
 - Create: `src/orchestrator/workers/health.py`
 - Create: `src/orchestrator/capabilities/__init__.py`
 - Create: `src/orchestrator/capabilities/discovery.py`
+- Modify: `tests/contracts/test_local_runtime.py`
 - Create: `tests/workers/test_health.py`
 - Create: `tests/capabilities/test_discovery.py`
 
 **Interfaces:**
 - Consumes: collector outcomes, `HealthRegistry`, runtime observations.
-- Produces: `evaluate_worker_health()`, `observe_capabilities()`.
+- Produces: `ConsolidatedCollectionResult`, `CollectionDiagnosticCode`,
+  `consolidate_collection_results()`, `evaluate_worker_health()`,
+  `observe_capabilities()`.
 
-- [ ] **Step 1: Write deterministic health tests**
+- [ ] **Step 1: Write contract, consolidation, and deterministic health tests**
 
-Test healthy required collectors, absent optional Docker as `WARNING`, resource collector failure as `DEGRADED`, and identity/security failure as `CRITICAL`. Assert checks are sorted and reuse existing `HealthReport` semantics.
+First add contract tests proving `CollectionResult` retains its original
+invariants and `ConsolidatedCollectionResult` is deeply immutable, accepts
+`PARTIAL` with `snapshot=None`, and rejects unknown fields.
+
+Then test healthy required collectors, absent optional Docker runtime as
+`WARNING`, resource collector failure as `DEGRADED`, and identity/security
+failure as `CRITICAL`. Assert checks are sorted and reuse existing
+`HealthReport` semantics.
+
+The exact required collector allowlist is `environment`, `hardware`, `software`,
+`runtime`, and `resources`. Required collectors map `SUCCESS` to `HEALTHY`; any
+other effective outcome (`PARTIAL`, `FAILED`, `UNSUPPORTED`, or missing) maps to
+`DEGRADED`. V0.1-B has no optional `CollectionResult` collectors. Docker is an
+optional runtime component: available maps to `HEALTHY`, while absent or
+unavailable maps to `WARNING`.
+
+Write failing consolidation tests for equivalent duplicates, conflicting
+`SUCCESS` snapshots, `SUCCESS + FAILED`, `SUCCESS + PARTIAL`, no `SUCCESS`, exact
+evidence deduplication, contradictory evidence preservation, canonical evidence
+ordering, permutation invariance, and output sorting by collector. Verify an
+unknown collector is consolidated but never creates a health check, including
+the reserved names `identity`, `security`, and `docker`. Reversing collection
+results must not change the `HealthReport`.
 
 - [ ] **Step 2: Write capability observation tests**
 
@@ -795,19 +822,48 @@ def test_duplicate_runtime_results_yield_one_deterministic_observation(
 - [ ] **Step 3: Run RED**
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest tests\workers\test_health.py tests\capabilities\test_discovery.py -v
+.\.venv\Scripts\python.exe -m pytest tests\contracts\test_local_runtime.py tests\workers\test_health.py tests\capabilities\test_discovery.py -v
 ```
 
-- [ ] **Step 4: Implement explicit mappings**
+- [ ] **Step 4: Implement consolidation, health, and explicit mappings**
+
+Add `CollectionDiagnosticCode` with exactly `DUPLICATE_EQUIVALENT`,
+`CONFLICTING_PAYLOADS`, and `MIXED_STATUSES`. Add the deeply immutable
+`ConsolidatedCollectionResult` without changing `CollectionResult`.
+
+Implement:
+
+```python
+def consolidate_collection_results(
+    results: tuple[CollectionResult, ...],
+) -> tuple[ConsolidatedCollectionResult, ...]:
+    ...
+```
+
+Group by collector without using arrival order as truth. Equivalent duplicates
+retain their status and snapshot, union exact-distinct evidence, and add
+`DUPLICATE_EQUIVALENT`. Conflicting `SUCCESS` payloads produce `PARTIAL` with no
+snapshot and `CONFLICTING_PAYLOADS`. Mixed success/non-success inputs add
+`MIXED_STATUSES`; keep the single compatible success snapshot. With no success,
+use `FAILED > PARTIAL > UNSUPPORTED` and preserve a snapshot only when all
+snapshot-bearing inputs agree. Never merge structured snapshots. Sort evidence
+by a canonical key, diagnostics by value, and output by collector.
+
+Make `evaluate_worker_health()` consolidate first. Only the five required
+collectors participate in health. Unknown collectors remain in consolidation
+output but create no check. Reserve `identity`, `security`, and `docker` for
+their legitimate sources. Docker health comes only from `RuntimeSnapshot`.
 
 Map Python to `python_runtime`, Git to `version_control`, Node.js/npm to `javascript_runtime`, PowerShell to `powershell_runtime`, VS Code to `code_editor`, and Docker to `container_runtime`. Consolidate duplicates by capability using severity `DEGRADED`, `OBSERVED`, `UNAVAILABLE`, `UNSUPPORTED`, then sort by capability name. Copy source evidence into every observation.
 
 - [ ] **Step 5: Run GREEN, suite, and commit**
 
+Configure pytest with `addopts = "-ra --import-mode=importlib"` so tests with the same basename in separate directories can coexist without turning test directories into packages or using prepend path mutation.
+
 ```powershell
-.\.venv\Scripts\python.exe -m pytest tests\workers\test_health.py tests\capabilities\test_discovery.py -v
+.\.venv\Scripts\python.exe -m pytest tests\contracts\test_local_runtime.py tests\workers\test_health.py tests\capabilities\test_discovery.py -v
 .\.venv\Scripts\python.exe -m pytest -q
-git add src/orchestrator/workers/health.py src/orchestrator/capabilities tests/workers/test_health.py tests/capabilities
+git add pyproject.toml src/orchestrator/contracts/discovery.py src/orchestrator/workers/health.py src/orchestrator/capabilities tests/contracts/test_local_runtime.py tests/workers/test_health.py tests/capabilities
 git diff --cached --check
 git commit -m "feat: derive worker health and capabilities"
 ```
