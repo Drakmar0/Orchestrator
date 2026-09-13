@@ -28,6 +28,15 @@ class BootstrapComponent:
     critical: bool = True
 
 
+_ALLOWED_TRANSITIONS: dict[SystemState, frozenset[SystemState]] = {
+    SystemState.CREATED: frozenset({SystemState.INITIALIZING}),
+    SystemState.INITIALIZING: frozenset(
+        {SystemState.DEGRADED, SystemState.LOCKED, SystemState.FAILED},
+    ),
+    SystemState.DEGRADED: frozenset({SystemState.LOCKED, SystemState.FAILED}),
+}
+
+
 class FoundationRuntime:
     """Initialize the foundation without allowing a READY state."""
 
@@ -57,16 +66,25 @@ class FoundationRuntime:
     def state(self) -> SystemState:
         return self._state
 
+    def transition_to(self, target: SystemState) -> None:
+        """Move the foundation to ``target`` through the approved table."""
+        allowed = _ALLOWED_TRANSITIONS.get(self._state, frozenset())
+        if target is not self._state and target not in allowed:
+            raise RuntimeError(
+                f"Invalid foundation state transition: {self._state} -> {target}",
+            )
+        self._state = target
+
     async def bootstrap(self) -> None:
         if self._state is not SystemState.CREATED:
             raise RuntimeError("FoundationRuntime can only bootstrap once")
 
-        self._state = SystemState.INITIALIZING
+        self.transition_to(SystemState.INITIALIZING)
         with correlation_context(self.correlation_id):
             try:
                 await self._run_bootstrap()
             except Exception as error:
-                self._state = SystemState.FAILED
+                self.transition_to(SystemState.FAILED)
                 self.health_registry.update(
                     HealthCheck(
                         component="event_bus",
@@ -112,11 +130,11 @@ class FoundationRuntime:
                 await component.initialize()
             except Exception as error:
                 if component.critical:
-                    self._state = SystemState.FAILED
+                    self.transition_to(SystemState.FAILED)
                     health_state = HealthState.CRITICAL
                     event_type = "system.bootstrap.failed"
                 else:
-                    self._state = SystemState.DEGRADED
+                    self.transition_to(SystemState.DEGRADED)
                     health_state = HealthState.DEGRADED
                     event_type = "system.bootstrap.degraded"
                 self.health_registry.update(

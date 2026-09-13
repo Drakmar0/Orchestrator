@@ -121,3 +121,184 @@ def test_handler_error_propagates_to_publisher() -> None:
         match="failed to handle system.bootstrap.started",
     ):
         asyncio.run(exercise())
+
+
+def test_publish_tracked_with_zero_subscribers_returns_zero_report() -> None:
+    from orchestrator.infrastructure.events.bus import EventBus
+
+    event = make_event()
+
+    async def exercise():
+        bus = EventBus()
+        return await bus.publish_tracked(event)
+
+    report = asyncio.run(exercise())
+
+    assert report.event_id == event.event_id
+    assert report.subscriber_count == 0
+    assert report.attempted_count == 0
+    assert report.delivered_count == 0
+
+
+def test_publish_tracked_counts_only_applicable_subscribers() -> None:
+    from orchestrator.infrastructure.events.bus import EventBus
+
+    event = make_event()
+    received: list[Event] = []
+
+    async def handler(received_event: Event) -> None:
+        received.append(received_event)
+
+    async def exercise():
+        bus = EventBus()
+        await bus.subscribe("other.event.type", handler)
+        await bus.subscribe(event.event_type, handler)
+        return await bus.publish_tracked(event)
+
+    report = asyncio.run(exercise())
+
+    assert report.subscriber_count == 1
+    assert report.attempted_count == 1
+    assert report.delivered_count == 1
+    assert received == [event]
+
+
+def test_publish_tracked_delivers_to_all_subscribers_in_order() -> None:
+    from orchestrator.infrastructure.events.bus import EventBus
+
+    event = make_event()
+    calls: list[str] = []
+
+    async def first(received_event: Event) -> None:
+        calls.append("first")
+
+    async def second(received_event: Event) -> None:
+        calls.append("second")
+
+    async def exercise():
+        bus = EventBus()
+        await bus.subscribe(event.event_type, first)
+        await bus.subscribe(event.event_type, second)
+        return await bus.publish_tracked(event)
+
+    report = asyncio.run(exercise())
+
+    assert calls == ["first", "second"]
+    assert report.subscriber_count == 2
+    assert report.attempted_count == 2
+    assert report.delivered_count == 2
+
+
+def test_publish_tracked_first_handler_failure_is_zero_delivery() -> None:
+    from orchestrator.contracts.events import EventDeliveryReport
+    from orchestrator.infrastructure.events.bus import (
+        EventBus,
+        EventDeliveryError,
+    )
+
+    event = make_event()
+    invoked: list[str] = []
+
+    async def failing(received_event: Event) -> None:
+        invoked.append("failing")
+        raise RuntimeError("first handler exploded")
+
+    async def untouched(received_event: Event) -> None:
+        invoked.append("untouched")
+
+    async def exercise():
+        bus = EventBus()
+        await bus.subscribe(event.event_type, failing)
+        await bus.subscribe(event.event_type, untouched)
+        return await bus.publish_tracked(event)
+
+    with pytest.raises(EventDeliveryError) as excinfo:
+        asyncio.run(exercise())
+
+    report = excinfo.value.report
+    assert isinstance(report, EventDeliveryReport)
+    assert report.event_id == event.event_id
+    assert report.subscriber_count == 2
+    assert report.attempted_count == 1
+    assert report.delivered_count == 0
+    assert invoked == ["failing"]
+    assert isinstance(excinfo.value.__cause__, RuntimeError)
+    assert str(excinfo.value.__cause__) == "first handler exploded"
+
+
+def test_publish_tracked_stops_on_first_failure_after_successful_deliveries() -> None:
+    from orchestrator.infrastructure.events.bus import (
+        EventBus,
+        EventDeliveryError,
+    )
+
+    event = make_event()
+    invoked: list[str] = []
+
+    async def first(received_event: Event) -> None:
+        invoked.append("first")
+
+    async def second(received_event: Event) -> None:
+        invoked.append("second")
+        raise RuntimeError("second handler exploded")
+
+    async def third(received_event: Event) -> None:
+        invoked.append("third")
+
+    async def exercise():
+        bus = EventBus()
+        await bus.subscribe(event.event_type, first)
+        await bus.subscribe(event.event_type, second)
+        await bus.subscribe(event.event_type, third)
+        return await bus.publish_tracked(event)
+
+    with pytest.raises(EventDeliveryError) as excinfo:
+        asyncio.run(exercise())
+
+    report = excinfo.value.report
+    assert report.subscriber_count == 3
+    assert report.attempted_count == 2
+    assert report.delivered_count == 1
+    assert invoked == ["first", "second"]
+    assert str(excinfo.value.__cause__) == "second handler exploded"
+
+
+def test_publish_tracked_report_excludes_arbitrary_handler_text() -> None:
+    from orchestrator.infrastructure.events.bus import (
+        EventBus,
+        EventDeliveryError,
+    )
+
+    event = make_event()
+
+    async def failing(received_event: Event) -> None:
+        raise RuntimeError("SECRET-ARBITRARY-HANDLER-TEXT")
+
+    async def exercise():
+        bus = EventBus()
+        await bus.subscribe(event.event_type, failing)
+        return await bus.publish_tracked(event)
+
+    with pytest.raises(EventDeliveryError) as excinfo:
+        asyncio.run(exercise())
+
+    assert "SECRET-ARBITRARY-HANDLER-TEXT" not in str(excinfo.value.report)
+    assert "SECRET-ARBITRARY-HANDLER-TEXT" not in str(excinfo.value)
+
+
+def test_publish_historical_api_remains_intact() -> None:
+    from orchestrator.infrastructure.events.bus import EventBus
+
+    event = make_event()
+    received: list[Event] = []
+
+    async def handler(received_event: Event) -> None:
+        received.append(received_event)
+
+    async def exercise():
+        bus = EventBus()
+        await bus.subscribe(event.event_type, handler)
+        return await bus.publish(event)
+
+    assert asyncio.run(exercise()) is None
+    assert received == [event]

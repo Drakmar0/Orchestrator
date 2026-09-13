@@ -1,6 +1,7 @@
 """Consolidated immutable local runtime snapshot contract."""
 
 from datetime import datetime
+from enum import StrEnum
 from typing import Self
 
 from pydantic import field_validator, model_validator
@@ -20,6 +21,18 @@ from orchestrator.contracts.identity import IdentityType
 from orchestrator.contracts.security import IdentitySnapshot, SecurityContext
 from orchestrator.contracts.system import HealthState
 from orchestrator.contracts.workers import Worker
+
+
+class LocalRuntimeFailureCode(StrEnum):
+    """Approved terminal reason codes emitted by LocalRuntime bootstrap."""
+
+    SECURITY_INTEGRITY_FAILED = "SECURITY_INTEGRITY_FAILED"
+    WORKER_CONTINUITY_FAILED = "WORKER_CONTINUITY_FAILED"
+    DISCOVERY_INCOMPLETE = "DISCOVERY_INCOMPLETE"
+    DISCOVERY_CONFIGURATION_FAILED = "DISCOVERY_CONFIGURATION_FAILED"
+    EVENT_PUBLICATION_FAILED = "EVENT_PUBLICATION_FAILED"
+    PERSISTENCE_FAILED = "PERSISTENCE_FAILED"
+    UNEXPECTED_RUNTIME_FAILURE = "UNEXPECTED_RUNTIME_FAILURE"
 
 
 class LocalRuntimeSnapshot(ContractModel):
