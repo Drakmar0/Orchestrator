@@ -356,6 +356,60 @@ Evidence se deduplica únicamente por igualdad exacta y se ordena mediante una
 clave canónica independiente del orden de entrada. Los diagnósticos se ordenan
 determinísticamente por su valor.
 
+`DiscoveryReport` representa una ejecución completa o parcial de discovery y
+queda fijado así:
+
+```text
+results: tuple[CollectionResult, ...]
+consolidated_results: tuple[ConsolidatedCollectionResult, ...]
+started_at: aware UTC datetime
+completed_at: aware UTC datetime
+```
+
+Es profundamente inmutable, exige `completed_at >= started_at` y almacena sólo
+esas cuatro fuentes de verdad. Expone como vistas derivadas de sólo lectura
+`environment`, `hardware`, `software`, `runtimes`, `resources`, `failures` y
+`evidence`. Una vista de snapshot devuelve un valor únicamente cuando el
+resultado consolidado del collector correspondiente es `SUCCESS`; un resultado
+`PARTIAL`, aunque conserve snapshot, no es un snapshot completo. `failures`
+contiene los resultados consolidados cuyo estado no es `SUCCESS`. `evidence`
+aplana la evidencia consolidada, la deduplica por igualdad exacta y la ordena
+por la representación JSON canónica completa de cada elemento.
+
+`DiscoveryCoordinator` recibe `DiscoveryConfig`, los cinco puertos tipados
+`environment`, `hardware`, `software`, `runtime` y `resources`, y un reloj
+inyectado `Callable[[], datetime]`. `collect() -> DiscoveryReport` ejecuta los
+collectors habilitados en el orden configurado, produce un `CollectionResult`
+por ejecución y consolida todos los resultados antes de construir el reporte.
+No calcula health ni capabilities y no recibe estado de identidad o seguridad.
+
+Antes de ejecutar cualquier collector valida toda la secuencia
+`enabled_collectors`. Un nombre desconocido o repetido produce
+`DiscoveryConfigurationError` sin ejecutar parcialmente la lista. La omisión
+deliberada de un collector requerido no es un error de configuración: queda
+ausente y hace que el builder considere incompleto el reporte. El Coordinator
+no reintenta, repara ni ejecuta comandos arbitrarios.
+
+El nombre del puerto registrado es siempre la identidad del collector. Un
+`UnsupportedDiscovery` produce `UNSUPPORTED`; un `CollectorFailure` produce
+`FAILED`. Ambos eliminan el snapshot, normalizan el código de fallo y descartan
+texto arbitrario de la excepción. La evidencia sintética usa:
+
+```text
+source = "discovery.coordinator"
+collector = registered port name
+timestamp = injected aware UTC clock
+method = "collector-exception"
+confidence = 1.0
+normalized_value = normalized failure code
+raw_reference = None
+```
+
+El Coordinator valida además el tipo exacto del snapshot que devuelve cada
+puerto. Un tipo incorrecto se convierte en `FAILED`, sin propagar un crash, con
+`failure_code="snapshot-type-mismatch"`, `failure_message=None` y evidencia
+sintética equivalente cuya `method` es `collector-contract-validation`.
+
 En forma resumida:
 
 - `EnvironmentSnapshot`: OS, versión, arquitectura, hostname, locale, timezone, Python y contexto del proceso.
@@ -533,6 +587,65 @@ created_at: aware datetime
 ```
 
 El snapshot es inmutable, autoconsistente y contiene nuevas marcas temporales en cada boot aunque reutilice las mismas identidades.
+
+`build_local_runtime_snapshot()` pertenece a
+`orchestrator.runtime.local_snapshot` y tiene esta firma:
+
+```python
+def build_local_runtime_snapshot(
+    *,
+    report: DiscoveryReport,
+    system_identity: IdentitySnapshot,
+    worker: Worker,
+    security_context: SecurityContext,
+    worker_registry: WorkerRegistry,
+    created_at: datetime,
+) -> LocalRuntimeSnapshot:
+    ...
+```
+
+`created_at` debe ser UTC y timezone-aware. El caller controla ese valor; el
+builder no consulta otro reloj. El builder sólo acepta un reporte con resultados
+`SUCCESS` y snapshots del tipo correcto para los cinco collectors requeridos.
+Si falta uno, lanza `IncompleteDiscoveryError` con la lista estable de nombres
+faltantes, sin fabricar datos, actualizar el Worker, escribir persistencia ni
+crear `LocalRuntimeSnapshot`. Tarea 12 captura ese error, degrada el runtime y
+retorna `None`.
+
+Con un reporte completo, el builder calcula health exactamente una vez con
+`identity_ok=True` y `security_ok=security_context.identity_integrity`, y deriva
+capabilities desde `RuntimeSnapshot`. Actualiza mediante
+`WorkerRegistry.update_observation()` el Worker existente, preservando
+`worker_id`, `system_identity_id`, `worker.identity.identity_id`, `trust_state`,
+`worker.identity.trust_level`, fingerprint y provenance. Actualiza health,
+capability observations, `observed_at=created_at`, las referencias de inventario
+y recursos y status con este mapping:
+
+```text
+HEALTHY  -> ACTIVE
+WARNING  -> ACTIVE
+DEGRADED -> DEGRADED
+CRITICAL -> LOCKED
+```
+
+Las referencias de inventario y recursos tienen formato
+`sha256:<64 lowercase hex>` y digieren respectivamente el `HardwareSnapshot` y
+el `ResourceSnapshot` completos. Para cada snapshot se serializa:
+
+```python
+json.dumps(
+    snapshot.model_dump(mode="json"),
+    sort_keys=True,
+    separators=(",", ":"),
+    ensure_ascii=False,
+).encode("utf-8")
+```
+
+La evidencia final aplana toda la evidencia del reporte, deduplica únicamente
+por igualdad exacta, ordena por la representación JSON canónica completa y se
+convierte en tuple. El builder no añade provenance al Worker ni eleva trust.
+La identidad de sistema validada es una precondición explícita; no reinterpreta
+su integridad desde `IdentitySnapshot`.
 
 ## Bootstrap integrado
 

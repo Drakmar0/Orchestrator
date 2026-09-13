@@ -873,57 +873,166 @@ git commit -m "feat: derive worker health and capabilities"
 ### Task 11: Discovery Coordinator and Immutable Local Snapshot
 
 **Files:**
+- Modify: `src/orchestrator/contracts/discovery.py`
 - Create: `src/orchestrator/discovery/coordinator.py`
-- Create: `src/orchestrator/runtime/snapshot.py`
+- Create: `src/orchestrator/runtime/local_snapshot.py`
+- Modify: `tests/contracts/test_local_runtime.py`
 - Create: `tests/discovery/test_coordinator.py`
-- Create: `tests/runtime/test_snapshot.py`
+- Create: `tests/runtime/test_local_snapshot.py`
 
 **Interfaces:**
-- Consumes: five collector ports, failure classifications, Worker Registry, health and capability functions.
-- Produces: `DiscoveryReport`, `DiscoveryCoordinator.collect()`, `build_local_runtime_snapshot()`.
+- Consumes: `DiscoveryConfig`, five typed collector ports, classified collector failures, Worker Registry, health evaluation, and capability observation.
+- Produces: immutable `DiscoveryReport`, `DiscoveryCoordinator.collect()`, `IncompleteDiscoveryError`, and `build_local_runtime_snapshot()`.
 
-- [ ] **Step 1: Write success, partial failure, deterministic order, and immutable snapshot tests**
+- [ ] **Step 1: Write `DiscoveryReport` contract tests**
 
 ```python
-def test_resource_failure_degrades_report_but_preserves_other_snapshots(
-    coordinator_with_resource_failure,
-) -> None:
-    report = coordinator_with_resource_failure.collect()
-    assert report.failures[0].collector == "resources"
-    assert report.health.state is HealthState.DEGRADED
-    assert report.environment.hostname == "ROGFLOWX13"
-
-
-def test_snapshot_is_immutable_and_collects_all_evidence(
-    complete_discovery_report, system_identity, worker, security_context,
-) -> None:
-    snapshot = build_local_runtime_snapshot(
-        report=complete_discovery_report,
-        system_identity=system_identity,
-        worker=worker,
-        security_context=security_context,
-    )
+def test_discovery_report_is_deeply_immutable(complete_report) -> None:
     with pytest.raises(ValidationError):
-        snapshot.worker = another_worker
-    assert snapshot.evidence == tuple(sorted(snapshot.evidence, key=evidence_key))
+        complete_report.results += complete_report.results
+
+
+def test_partial_result_is_not_exposed_as_complete_snapshot(
+    report_with_partial_resources,
+) -> None:
+    assert report_with_partial_resources.resources is None
+    assert report_with_partial_resources.failures[0].collector == "resources"
 ```
 
-- [ ] **Step 2: Run RED**
+Cover aware UTC `started_at` and `completed_at`, monotonic interval validation,
+derived snapshot views, derived failures, exact evidence deduplication, canonical
+evidence ordering, unknown collector preservation, and `PARTIAL` snapshot hiding.
+
+- [ ] **Step 2: Write Coordinator behavior tests**
+
+Use fakes for all five typed ports and an injected UTC clock. Cover configured
+execution order, complete validation before execution, unknown and duplicate
+names raising `DiscoveryConfigurationError`, deliberately omitted required
+collectors remaining absent, no retries, and integrated consolidation.
+
+Cover `UnsupportedDiscovery -> UNSUPPORTED`, `CollectorFailure -> FAILED`, and
+wrong snapshot type -> `FAILED`. Assert that the registered port name overrides
+the exception collector, `failure_message` is always `None`, arbitrary exception
+text is absent, and synthetic evidence uses the exact approved fields and
+methods.
+
+- [ ] **Step 3: Write local snapshot builder tests**
+
+Cover complete report construction and incomplete report rejection. For
+`IncompleteDiscoveryError`, assert a deterministic missing-collector list and
+prove that `WorkerRegistry.update_observation()` and persistence are untouched.
+Cover one health calculation, capability calculation, all four
+`HealthState -> WorkerStatus` mappings, UTC `created_at`, preserved identities,
+trust, fingerprint and Worker provenance, and `observed_at=created_at`.
+
+Verify both content-addressed references against SHA-256 of the complete
+canonical JSON snapshots. Verify final evidence exact deduplication and ordering
+by full canonical JSON, plus deep immutability of the returned
+`LocalRuntimeSnapshot`.
+
+- [ ] **Step 4: Run RED and verify expected missing behavior**
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest tests\discovery\test_coordinator.py tests\runtime\test_snapshot.py -v
+.\.venv\Scripts\python.exe -m pytest tests\contracts\test_local_runtime.py tests\discovery\test_coordinator.py tests\runtime\test_local_snapshot.py -v
 ```
 
-- [ ] **Step 3: Implement deterministic orchestration**
+The new tests must fail because the Task 11 contracts and modules do not yet
+exist or lack the approved behavior. Existing baseline tests must remain green.
 
-Collect in configured order. Record `UnsupportedDiscovery` as an expected unsupported outcome, `CollectorFailure` as degraded evidence, and propagate identity/security failures. Do not synthesize healthy data for failed collectors. `build_local_runtime_snapshot()` flattens and sorts evidence by `(collector, source, timestamp.isoformat(), method)`, computes health/capabilities, updates the existing Worker observation, and returns `LocalRuntimeSnapshot`.
+- [ ] **Step 5: Add `DiscoveryReport` and deterministic derived views**
 
-- [ ] **Step 4: Run GREEN, suite, and commit**
+Add the deeply immutable contract to `contracts.discovery` with stored fields
+`results`, `consolidated_results`, `started_at`, and `completed_at`. Require
+UTC-aware timestamps and `completed_at >= started_at`. Derive `environment`,
+`hardware`, `software`, `runtimes`, `resources`, `failures`, and `evidence`
+from `consolidated_results`; expose snapshots only for matching `SUCCESS`
+results.
+
+- [ ] **Step 6: Implement deterministic Coordinator**
+
+Use the exact constructor:
+
+```python
+DiscoveryCoordinator(
+    *,
+    config: DiscoveryConfig,
+    environment: Collector[EnvironmentSnapshot],
+    hardware: Collector[HardwareSnapshot],
+    software: Collector[SoftwareSnapshot],
+    runtime: Collector[RuntimeSnapshot],
+    resources: Collector[ResourceSnapshot],
+    clock: Callable[[], datetime],
+)
+```
+
+`collect() -> DiscoveryReport` validates the entire enabled list before any
+execution, then collects once in configured order and consolidates through
+`consolidate_collection_results()`. Unknown or duplicate names raise
+`DiscoveryConfigurationError`; omitted valid collectors remain absent.
+
+Use the registered port name for result and evidence identity. Convert
+`UnsupportedDiscovery` and `CollectorFailure` to safe results with normalized
+failure codes, `failure_message=None`, no arbitrary exception text, and evidence
+from `discovery.coordinator` using `collector-exception`. Validate the exact
+snapshot type for each port; mismatch becomes `FAILED` with
+`snapshot-type-mismatch` and `collector-contract-validation`. Every Coordinator
+timestamp comes from the injected aware UTC clock. Do not calculate health,
+capabilities, identity, or security here.
+
+- [ ] **Step 7: Implement strict local snapshot construction**
+
+Create `IncompleteDiscoveryError` in `runtime.local_snapshot` and the exact
+builder signature:
+
+```python
+def build_local_runtime_snapshot(
+    *,
+    report: DiscoveryReport,
+    system_identity: IdentitySnapshot,
+    worker: Worker,
+    security_context: SecurityContext,
+    worker_registry: WorkerRegistry,
+    created_at: datetime,
+) -> LocalRuntimeSnapshot:
+    ...
+```
+
+Require `SUCCESS` snapshots of the correct type for all five collectors and a
+UTC-aware `created_at`. Incomplete input raises before health, Worker update, or
+persistence. With complete input, call health once with `identity_ok=True` and
+`security_ok=security_context.identity_integrity`, derive capabilities from the
+runtime snapshot, and update the existing Worker through
+`worker_registry.update_observation()`.
+
+Preserve Worker and identity IDs, trust state and level, fingerprint, and Worker
+provenance. Update health, capabilities, observed time, references, and status:
+`HEALTHY/WARNING -> ACTIVE`, `DEGRADED -> DEGRADED`, `CRITICAL -> LOCKED`.
+Do not add provenance or elevate trust.
+
+Generate inventory and resources references as `sha256:<64 lowercase hex>` over
+the complete `HardwareSnapshot` and `ResourceSnapshot` respectively, using
+`model_dump(mode="json")` and `json.dumps(sort_keys=True,
+separators=(",", ":"), ensure_ascii=False).encode("utf-8")`. Flatten report
+evidence, deduplicate by exact equality, order by each evidence item's complete
+canonical JSON, and return a deeply immutable `LocalRuntimeSnapshot`.
+
+- [ ] **Step 8: Run specific GREEN and refactor verification**
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest tests\discovery\test_coordinator.py tests\runtime\test_snapshot.py -v
+.\.venv\Scripts\python.exe -m pytest tests\contracts\test_local_runtime.py tests\discovery\test_coordinator.py tests\runtime\test_local_snapshot.py -v
+```
+
+Review against spec and closed contracts. Do not modify `CollectionResult`, add
+health or capabilities to `DiscoveryReport`, synthesize snapshots, use exception
+collector names, elevate trust, or persist an incomplete report.
+
+- [ ] **Step 9: Run final verification and commit**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\contracts\test_local_runtime.py tests\discovery\test_coordinator.py tests\runtime\test_local_snapshot.py -v
 .\.venv\Scripts\python.exe -m pytest -q
-git add src/orchestrator/discovery/coordinator.py src/orchestrator/runtime/snapshot.py tests/discovery tests/runtime/test_snapshot.py
+git diff --check
+git add src/orchestrator/contracts/discovery.py src/orchestrator/discovery/coordinator.py src/orchestrator/runtime/local_snapshot.py tests/contracts/test_local_runtime.py tests/discovery/test_coordinator.py tests/runtime/test_local_snapshot.py
 git diff --cached --check
 git commit -m "feat: coordinate local runtime discovery"
 ```
