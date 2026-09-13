@@ -1,6 +1,7 @@
 """Deeply immutable discovery contracts."""
 
-from datetime import datetime
+import json
+from datetime import datetime, timedelta
 from enum import StrEnum
 from typing import Self, TypeAlias
 
@@ -189,3 +190,101 @@ class ConsolidatedCollectionResult(ContractModel):
     snapshot: DiscoverySnapshot | None
     evidence: tuple[DiscoveryEvidence, ...]
     diagnostics: tuple[CollectionDiagnosticCode, ...]
+
+
+def _require_aware_utc_datetime(value: datetime) -> datetime:
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError("datetime must be timezone-aware")
+    if value.utcoffset() != timedelta(0):
+        raise ValueError("datetime must be UTC")
+    return value
+
+
+def _canonical_json(value) -> str:
+    return json.dumps(
+        value.model_dump(mode="json"),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+
+
+class DiscoveryReport(ContractModel):
+    """Deeply immutable report of one discovery run.
+
+    Only the four stored fields are authoritative; snapshot views, failures and
+    evidence are derived read-only views over ``consolidated_results``.
+    """
+
+    results: tuple[CollectionResult, ...]
+    consolidated_results: tuple[ConsolidatedCollectionResult, ...]
+    started_at: datetime
+    completed_at: datetime
+
+    _validate_started_at = field_validator("started_at")(
+        _require_aware_utc_datetime,
+    )
+    _validate_completed_at = field_validator("completed_at")(
+        _require_aware_utc_datetime,
+    )
+
+    @model_validator(mode="after")
+    def validate_interval(self) -> Self:
+        if self.completed_at < self.started_at:
+            raise ValueError("completed_at must be on or after started_at")
+        return self
+
+    @property
+    def environment(self) -> EnvironmentSnapshot | None:
+        return self._snapshot_view("environment", EnvironmentSnapshot)
+
+    @property
+    def hardware(self) -> HardwareSnapshot | None:
+        return self._snapshot_view("hardware", HardwareSnapshot)
+
+    @property
+    def software(self) -> SoftwareSnapshot | None:
+        return self._snapshot_view("software", SoftwareSnapshot)
+
+    @property
+    def runtimes(self) -> RuntimeSnapshot | None:
+        return self._snapshot_view("runtime", RuntimeSnapshot)
+
+    @property
+    def resources(self) -> ResourceSnapshot | None:
+        return self._snapshot_view("resources", ResourceSnapshot)
+
+    @property
+    def failures(self) -> tuple[ConsolidatedCollectionResult, ...]:
+        return tuple(
+            result
+            for result in self.consolidated_results
+            if result.status is not CollectionStatus.SUCCESS
+        )
+
+    @property
+    def evidence(self) -> tuple[DiscoveryEvidence, ...]:
+        seen: set[str] = set()
+        distinct: list[DiscoveryEvidence] = []
+        for result in self.consolidated_results:
+            for item in result.evidence:
+                key = _canonical_json(item)
+                if key not in seen:
+                    seen.add(key)
+                    distinct.append(item)
+        return tuple(sorted(distinct, key=_canonical_json))
+
+    def _snapshot_view(
+        self,
+        collector: str,
+        snapshot_type: type,
+    ) -> DiscoverySnapshot | None:
+        for result in self.consolidated_results:
+            if result.collector != collector:
+                continue
+            if result.status is not CollectionStatus.SUCCESS:
+                return None
+            if type(result.snapshot) is not snapshot_type:
+                return None
+            return result.snapshot
+        return None

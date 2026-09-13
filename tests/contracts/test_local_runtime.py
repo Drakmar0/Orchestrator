@@ -1,5 +1,6 @@
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+import json
 from typing import Any, get_args, get_origin
 from uuid import uuid4
 
@@ -545,3 +546,221 @@ def test_complete_snapshot_is_deeply_immutable() -> None:
     assert_value_is_deeply_immutable(snapshot)
     with pytest.raises(ValidationError):
         snapshot.health = HealthState.CRITICAL
+
+
+def _success_discovery_result(collector: str, snapshot) -> CollectionResult:
+    return CollectionResult(
+        collector=collector,
+        status=CollectionStatus.SUCCESS,
+        snapshot=snapshot,
+        evidence=(evidence(),),
+    )
+
+
+def _complete_discovery_results() -> tuple[CollectionResult, ...]:
+    return (
+        _success_discovery_result("environment", environment_snapshot()),
+        _success_discovery_result("hardware", hardware_snapshot()),
+        _success_discovery_result("software", software_snapshot()),
+        _success_discovery_result("runtime", runtime_snapshot()),
+        _success_discovery_result("resources", resource_snapshot()),
+    )
+
+
+def _build_discovery_report(
+    results: tuple[CollectionResult, ...],
+    *,
+    started_at: datetime | None = None,
+    completed_at: datetime | None = None,
+):
+    from orchestrator.contracts.discovery import DiscoveryReport
+    from orchestrator.workers.health import consolidate_collection_results
+
+    return DiscoveryReport(
+        results=results,
+        consolidated_results=consolidate_collection_results(results),
+        started_at=started_at or aware_time(),
+        completed_at=completed_at or aware_time(),
+    )
+
+
+def _canonical_evidence_key(item) -> str:
+    return json.dumps(
+        item.model_dump(mode="json"),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+
+
+def test_discovery_report_is_deeply_immutable() -> None:
+    report = _build_discovery_report(_complete_discovery_results())
+
+    assert_value_is_deeply_immutable(report)
+    with pytest.raises(ValidationError):
+        report.results += report.results
+
+
+def test_discovery_report_rejects_unknown_fields() -> None:
+    from orchestrator.contracts.discovery import DiscoveryReport
+
+    with pytest.raises(ValidationError):
+        DiscoveryReport(
+            results=(),
+            consolidated_results=(),
+            started_at=aware_time(),
+            completed_at=aware_time(),
+            surprise=True,
+        )
+
+
+def test_discovery_report_requires_aware_utc_datetimes() -> None:
+    from orchestrator.contracts.discovery import DiscoveryReport
+
+    with pytest.raises(ValidationError, match="timezone-aware"):
+        DiscoveryReport(
+            results=(),
+            consolidated_results=(),
+            started_at=datetime(2026, 9, 11, 12, 0),
+            completed_at=aware_time(),
+        )
+    with pytest.raises(ValidationError, match="UTC"):
+        DiscoveryReport(
+            results=(),
+            consolidated_results=(),
+            started_at=aware_time(),
+            completed_at=datetime(
+                2026, 9, 11, 12, 1,
+                tzinfo=timezone(timedelta(hours=2)),
+            ),
+        )
+
+
+def test_discovery_report_requires_completed_after_started() -> None:
+    from orchestrator.contracts.discovery import DiscoveryReport
+
+    with pytest.raises(ValidationError):
+        DiscoveryReport(
+            results=(),
+            consolidated_results=(),
+            started_at=aware_time() + timedelta(seconds=10),
+            completed_at=aware_time(),
+        )
+
+
+def test_discovery_report_derives_success_snapshot_views() -> None:
+    report = _build_discovery_report(_complete_discovery_results())
+
+    assert report.environment == environment_snapshot()
+    assert report.hardware == hardware_snapshot()
+    assert report.software == software_snapshot()
+    assert report.runtimes == runtime_snapshot()
+    assert report.resources == resource_snapshot()
+    assert report.failures == ()
+
+
+def test_partial_result_is_not_exposed_as_complete_snapshot() -> None:
+    results = _complete_discovery_results()[:4] + (
+        CollectionResult(
+            collector="resources",
+            status=CollectionStatus.PARTIAL,
+            snapshot=resource_snapshot(),
+            evidence=(evidence(),),
+            failure_code="PARTIAL_DATA",
+        ),
+    )
+    report = _build_discovery_report(results)
+
+    assert report.resources is None
+    assert report.failures[0].collector == "resources"
+
+
+def test_discovery_report_failures_are_only_non_success() -> None:
+    results = _complete_discovery_results()[:4] + (
+        CollectionResult(
+            collector="resources",
+            status=CollectionStatus.FAILED,
+            snapshot=None,
+            evidence=(evidence(),),
+            failure_code="COLLECTOR_FAILED",
+        ),
+    )
+    report = _build_discovery_report(results)
+
+    assert report.environment == environment_snapshot()
+    assert [failure.collector for failure in report.failures] == ["resources"]
+
+
+def test_discovery_report_deduplicates_and_orders_evidence_canonically() -> None:
+    shared = evidence()
+    distinct = DiscoveryEvidence(
+        source="zeta",
+        collector="hardware",
+        timestamp=aware_time(),
+        method="stdlib",
+        confidence=1.0,
+        normalized_value="Linux",
+    )
+    results = (
+        CollectionResult(
+            collector="environment",
+            status=CollectionStatus.SUCCESS,
+            snapshot=environment_snapshot(),
+            evidence=(shared,),
+        ),
+        CollectionResult(
+            collector="hardware",
+            status=CollectionStatus.SUCCESS,
+            snapshot=hardware_snapshot(),
+            evidence=(shared, distinct),
+        ),
+    )
+    report = _build_discovery_report(results)
+
+    assert len(report.evidence) == 2
+    assert report.evidence == tuple(
+        sorted((shared, distinct), key=_canonical_evidence_key)
+    )
+
+
+def test_discovery_report_preserves_unknown_collectors() -> None:
+    results = _complete_discovery_results() + (
+        _success_discovery_result("mystery", environment_snapshot()),
+    )
+    report = _build_discovery_report(results)
+
+    collectors = [item.collector for item in report.consolidated_results]
+    assert "mystery" in collectors
+    assert collectors == sorted(collectors)
+    assert report.environment == environment_snapshot()
+
+
+def test_discovery_report_uses_unescaped_canonical_unicode_order() -> None:
+    zulu = DiscoveryEvidence(
+        source="same-source",
+        collector="environment",
+        timestamp=aware_time(),
+        method="test",
+        confidence=1.0,
+        normalized_value="z",
+    )
+    accented = DiscoveryEvidence(
+        source="same-source",
+        collector="environment",
+        timestamp=aware_time(),
+        method="test",
+        confidence=1.0,
+        normalized_value="é",
+    )
+    results = (
+        CollectionResult(
+            collector="environment",
+            status=CollectionStatus.SUCCESS,
+            snapshot=environment_snapshot(),
+            evidence=(accented, zulu),
+        ),
+    )
+
+    report = _build_discovery_report(results)
+
+    assert tuple(item.normalized_value for item in report.evidence) == ("z", "é")
