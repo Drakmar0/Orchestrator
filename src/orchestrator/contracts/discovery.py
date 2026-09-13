@@ -175,3 +175,17 @@ class CollectionResult(ContractModel):
                 "UNSUPPORTED and FAILED require no snapshot and a failure code",
             )
         return self
+
+
+class CollectionDiagnosticCode(StrEnum):
+    DUPLICATE_EQUIVALENT = "DUPLICATE_EQUIVALENT"
+    CONFLICTING_PAYLOADS = "CONFLICTING_PAYLOADS"
+    MIXED_STATUSES = "MIXED_STATUSES"
+
+
+class ConsolidatedCollectionResult(ContractModel):
+    collector: str
+    status: CollectionStatus
+    snapshot: DiscoverySnapshot | None
+    evidence: tuple[DiscoveryEvidence, ...]
+    diagnostics: tuple[CollectionDiagnosticCode, ...]

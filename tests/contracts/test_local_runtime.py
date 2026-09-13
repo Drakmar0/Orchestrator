@@ -13,8 +13,10 @@ from orchestrator.contracts.capabilities import (
 )
 from orchestrator.contracts.discovery import (
     Accelerator,
+    CollectionDiagnosticCode,
     CollectionResult,
     CollectionStatus,
+    ConsolidatedCollectionResult,
     DiscoveryEvidence,
     EnvironmentSnapshot,
     HardwareSnapshot,
@@ -314,6 +316,92 @@ def test_collection_result_status_invariants(
             CollectionResult(**values)
 
 
+def test_consolidated_collection_result_is_deeply_immutable() -> None:
+    result = ConsolidatedCollectionResult(
+        collector="environment",
+        status=CollectionStatus.SUCCESS,
+        snapshot=environment_snapshot(),
+        evidence=(evidence(),),
+        diagnostics=(CollectionDiagnosticCode.DUPLICATE_EQUIVALENT,),
+    )
+
+    assert_value_is_deeply_immutable(result)
+    with pytest.raises(ValidationError):
+        result.collector = "hardware"
+
+
+def test_consolidated_collection_result_rejects_unknown_fields() -> None:
+    with pytest.raises(ValidationError):
+        ConsolidatedCollectionResult(
+            collector="environment",
+            status=CollectionStatus.SUCCESS,
+            snapshot=environment_snapshot(),
+            evidence=(evidence(),),
+            diagnostics=(),
+            surprise=True,
+        )
+
+
+def test_consolidated_partial_accepts_none_snapshot() -> None:
+    result = ConsolidatedCollectionResult(
+        collector="environment",
+        status=CollectionStatus.PARTIAL,
+        snapshot=None,
+        evidence=(evidence(),),
+        diagnostics=(CollectionDiagnosticCode.CONFLICTING_PAYLOADS,),
+    )
+    assert result.status is CollectionStatus.PARTIAL
+    assert result.snapshot is None
+
+
+def test_collection_result_retains_original_invariants() -> None:
+    with pytest.raises(ValidationError):
+        CollectionResult(
+            collector="environment",
+            status=CollectionStatus.SUCCESS,
+            snapshot=None,
+            evidence=(evidence(),),
+        )
+    with pytest.raises(ValidationError):
+        CollectionResult(
+            collector="environment",
+            status=CollectionStatus.SUCCESS,
+            snapshot=environment_snapshot(),
+            evidence=(evidence(),),
+            failure_code="FAILED",
+        )
+    with pytest.raises(ValidationError):
+        CollectionResult(
+            collector="environment",
+            status=CollectionStatus.PARTIAL,
+            snapshot=environment_snapshot(),
+            evidence=(evidence(),),
+        )
+    with pytest.raises(ValidationError):
+        CollectionResult(
+            collector="environment",
+            status=CollectionStatus.UNSUPPORTED,
+            snapshot=environment_snapshot(),
+            evidence=(evidence(),),
+            failure_code="UNSUPPORTED",
+        )
+    with pytest.raises(ValidationError):
+        CollectionResult(
+            collector="environment",
+            status=CollectionStatus.FAILED,
+            snapshot=None,
+            evidence=(evidence(),),
+        )
+
+
+def test_collection_diagnostic_code_has_exactly_three_values() -> None:
+    assert set(CollectionDiagnosticCode) == {
+        CollectionDiagnosticCode.DUPLICATE_EQUIVALENT,
+        CollectionDiagnosticCode.CONFLICTING_PAYLOADS,
+        CollectionDiagnosticCode.MIXED_STATUSES,
+    }
+
+
 @pytest.mark.parametrize(
     "factory",
     (
@@ -419,6 +507,7 @@ V01B_MODELS = (
     RuntimeSnapshot,
     ResourceSnapshot,
     CollectionResult,
+    ConsolidatedCollectionResult,
     CapabilityObservation,
     Worker,
     LocalRuntimeSnapshot,
