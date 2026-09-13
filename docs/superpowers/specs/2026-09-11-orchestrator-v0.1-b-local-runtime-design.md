@@ -649,67 +649,178 @@ su integridad desde `IdentitySnapshot`.
 
 ## Bootstrap integrado
 
-V0.1-B extiende `FoundationRuntime` mediante componentes y servicios explícitos sin romper el comportamiento probado de V0.1-A:
+`FoundationRuntime` continúa siendo el único owner del estado global. V0.1-B añade `transition_to(target: SystemState) -> None`. Después de inicializar `_state=CREATED` en `__init__`, toda transición interna o externa pasa por `transition_to()`; ninguna otra ruta escribe `_state` directamente.
+
+La tabla final es:
 
 ```text
-CREATED
--> INITIALIZING
--> configuration
--> system identity
--> security foundation
--> environment discovery
--> hardware/software/runtime/resources
--> worker continuity or enrollment
--> worker health
--> capability discovery
--> local runtime initialized
+CREATED      -> INITIALIZING
+INITIALIZING -> DEGRADED | LOCKED | FAILED
+DEGRADED     -> LOCKED | FAILED
+same state   -> same state, idempotent no-op
+ANY          -> READY prohibited
+LOCKED       -> any different state prohibited
+FAILED       -> any different state prohibited
+DEGRADED     -> INITIALIZING prohibited
 ```
 
-Eventos mínimos:
+Una transición inválida produce `RuntimeError`. `LOCKED` y `FAILED` son terminales, no existe recovery automático y `READY` continúa prohibido. `FoundationRuntime.bootstrap()` usa esta API en todas sus rutas, incluidas inicialización, degradación, fallo crítico y fallo de EventBus.
 
-- `system.identity.created`;
-- `system.identity.loaded`;
-- `system.identity.invalid`;
-- `security.context.initialized`;
-- `security.integrity.failed`;
-- `discovery.started`;
-- `discovery.collector.completed`;
-- `discovery.collector.failed`;
-- `discovery.completed`;
-- `worker.enrollment.started`;
-- `worker.registered`;
-- `worker.continuity.verified`;
-- `worker.continuity.failed`;
-- `worker.health.updated`;
-- `capability.observed`;
+### Entrega observable de eventos
+
+La API histórica `EventBus.publish(event) -> None` conserva retorno, excepciones y orden. V0.1-B añade el contrato profundamente inmutable:
+
+```text
+EventDeliveryReport
+  event_id: UUID
+  subscriber_count: int
+  attempted_count: int
+  delivered_count: int
+```
+
+Debe cumplir `0 <= delivered_count <= attempted_count <= subscriber_count`. `EventBus.publish_tracked(event) -> EventDeliveryReport` recorre subscribers en el orden existente. Incrementa `attempted_count` justo antes de cada handler y `delivered_count` sólo después de su retorno correcto. Ante el primer fallo detiene el recorrido y lanza `EventDeliveryError`, cuyo atributo `report` contiene el reporte parcial; la excepción original se conserva mediante chaining y su texto no se copia al reporte.
+
+Una entrega es parcial únicamente cuando `EventDeliveryError.report.delivered_count > 0`. Un fallo con `delivered_count == 0` es zero-delivery. Cero subscribers retorna exitosamente un reporte `0/0/0`: no constituye fallo ni entrega efectiva.
+
+### LocalRuntime
+
+`LocalRuntime` coordina servicios sin crear otra máquina de estados. Su constructor queda fijado así:
+
+```python
+class LocalRuntime:
+    def __init__(
+        self,
+        *,
+        foundation_runtime: FoundationRuntime,
+        worker_registry: WorkerRegistry,
+        discovery_factory: Callable[[Worker], DiscoveryCoordinator],
+        clock: Callable[[], datetime],
+        event_id_factory: Callable[[], UUID],
+    ) -> None:
+        ...
+```
+
+No recibe otro EventBus: usa exclusivamente `foundation_runtime.event_bus`. `bootstrap()` recibe el contrato persistente requerido por `WorkerRegistry.register()`:
+
+```python
+async def bootstrap(
+    self,
+    *,
+    system_identity: Identity,
+    security_context: SecurityContext,
+    worker_display_name: str,
+    fingerprint: str,
+) -> LocalRuntimeSnapshot | None:
+    ...
+```
+
+Convierte exactamente una vez `Identity -> IdentitySnapshot` mediante `identity_to_snapshot()`. La `Identity` original se entrega a `WorkerRegistry.register()`; el snapshot se entrega a `build_local_runtime_snapshot()`. No existe conversión inversa ni se aceptan ambas formas como parámetros.
+
+`bootstrap()` sólo comienza cuando `foundation_runtime.state is INITIALIZING`. Cualquier otro estado produce `RuntimeError` antes de consumir UUID o reloj, construir o publicar eventos, registrar Worker, crear discovery, ejecutar collectors, llamar el builder o modificar estado.
+
+Cada bootstrap genera un correlation UUID nuevo con la primera llamada a `event_id_factory()` y resetea `_last_event_id=None`. Cada evento realmente construido consume después exactamente un UUID, sin reservas anticipadas. El primer evento usa `causation_id=correlation_id`; los siguientes usan `_last_event_id or correlation_id`.
+
+LocalRuntime actualiza `_last_event_id` si y sólo si `delivered_count > 0`, tanto con reporte exitoso como con `EventDeliveryError`. Cero subscribers no cambia la cadena, pero tampoco falla el bootstrap.
+
+El orden exacto es:
+
+```text
+validate INITIALIZING precondition
+-> create correlation_id and reset _last_event_id
+-> runtime.local.bootstrap.started
+-> security preflight
+-> WorkerRegistry.register()
+-> runtime.local.worker.resolved
+-> discovery_factory(worker)
+-> DiscoveryCoordinator.collect()
+-> runtime.local.discovery.completed
+-> build_local_runtime_snapshot()
+-> runtime.local.snapshot.created
+-> runtime.local.initialized
+-> return LocalRuntimeSnapshot
+```
+
+Worker resolution ocurre antes de discovery. `register()` se llama una sola vez y conserva enrollment y continuidad. `runtime.local.discovery.completed` se intenta siempre después de obtener el reporte, incluso si es parcial, antes del builder.
+
+### Eventos LocalRuntime
+
+LocalRuntime emite únicamente:
+
+- `runtime.local.bootstrap.started`;
+- `runtime.local.worker.resolved`;
+- `runtime.local.discovery.completed`;
+- `runtime.local.snapshot.created`;
 - `runtime.local.initialized`;
 - `runtime.local.degraded`;
+- `runtime.local.locked`;
 - `runtime.local.failed`.
 
-Todos preservan `correlation_id`, encadenan `causation_id` y contienen provenance. Un fallo de entrega no puede quedar clasificado como éxito.
+Todos usan:
+
+```text
+source = "orchestrator.runtime.local"
+provenance = {"component": "local_runtime"}
+priority = 100
+timestamp = one injected clock() read, aware UTC with offset 00:00
+```
+
+Cada evento recibe un dict nuevo de provenance. Payloads exactos:
+
+```text
+runtime.local.bootstrap.started
+  system_identity_id: str
+
+runtime.local.worker.resolved
+  system_identity_id: str
+  worker_id: str
+
+runtime.local.discovery.completed
+  worker_id: str
+  complete: bool
+  failure_count: int
+
+runtime.local.snapshot.created
+  worker_id: str
+  inventory_reference: str
+  resources_reference: str
+
+runtime.local.initialized
+  worker_id: str
+
+runtime.local.degraded | runtime.local.locked | runtime.local.failed
+  worker_id: str | None
+  reason_code: str
+```
+
+No contienen excepciones, traceback, snapshots, salida cruda ni secretos. `LocalRuntimeFailureCode` contiene exactamente `SECURITY_INTEGRITY_FAILED`, `WORKER_CONTINUITY_FAILED`, `DISCOVERY_INCOMPLETE`, `DISCOVERY_CONFIGURATION_FAILED`, `EVENT_PUBLICATION_FAILED`, `PERSISTENCE_FAILED` y `UNEXPECTED_RUNTIME_FAILURE`.
+
+### Clasificación y publicación terminal
+
+La política exacta es:
+
+```text
+IncompleteDiscoveryError          -> DEGRADED
+security integrity failure        -> LOCKED
+WorkerContinuityError             -> LOCKED
+DiscoveryConfigurationError       -> FAILED
+persistence failure               -> FAILED
+event publication failure         -> FAILED
+unexpected runtime failure        -> FAILED
+successful bootstrap              -> INITIALIZING
+```
+
+Una lectura del reloj naive o con offset distinto de UTC es `UNEXPECTED_RUNTIME_FAILURE` y escala a `FAILED` si el estado lo permite. Si ya está `LOCKED`, conserva `LOCKED`.
+
+Ante fallo de publicación, LocalRuntime conserva el event ID como causa sólo cuando `delivered_count > 0`, transiciona a `FAILED` cuando la tabla lo permite e intenta `runtime.local.failed` una sola vez. Si el terminal también falla no hay tercer intento. Un fallo al publicar `runtime.local.degraded` escala `DEGRADED -> FAILED` y permite ese único intento de `runtime.local.failed`.
+
+`LOCKED` conserva precedencia. Si falla `runtime.local.locked`, el estado permanece `LOCKED`, no se intenta `runtime.local.failed` y se retorna `None`.
+
+Un fallo después de efectos persistentes no produce rollback destructivo. El bootstrap retorna snapshot sólo cuando seguridad, Worker, discovery, builder, persistencia y publicaciones requeridas terminan sin error. Retorna `None` para `DEGRADED`, `LOCKED` o `FAILED`. Un éxito total mantiene `FoundationRuntime.state == INITIALIZING` y nunca asigna `READY`.
 
 ## Clasificación de fallos
 
-Categorías:
+Las categorías incluyen condiciones no soportadas, discovery parcial, integridad de identidad, seguridad, continuidad, persistencia, entrega de eventos y fallos inesperados. Usan reason codes tipados y payloads escalares; no incluyen dumps de entorno, payloads arbitrarios ni secretos.
 
-- condición esperada no soportada;
-- ausencia opcional;
-- fallo recuperable de collector;
-- discovery parcial;
-- fallo de integridad de identidad;
-- fallo de seguridad;
-- fallo fatal del runtime.
-
-Política:
-
-```text
-recover when safe
-degrade when partial
-fail when unusable
-lock when identity, trust or security is compromised
-```
-
-Los fallos y sus evidencias son deterministas y observables. Las excepciones no incluyen dumps de entorno, payloads arbitrarios ni secretos.
 
 ## Privacidad y límites de entrada
 

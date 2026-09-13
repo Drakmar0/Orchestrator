@@ -1042,69 +1042,260 @@ git commit -m "feat: coordinate local runtime discovery"
 ### Task 12: Local Runtime Bootstrap and Events
 
 **Files:**
-- Create: `src/orchestrator/runtime/local.py`
+- Modify: `docs/superpowers/specs/2026-09-11-orchestrator-v0.1-b-local-runtime-design.md`
+- Modify: `docs/superpowers/plans/2026-09-11-orchestrator-v0.1-b-local-runtime.md`
+- Modify: `src/orchestrator/contracts/events.py`
+- Modify: `tests/contracts/test_events.py`
+- Modify: `src/orchestrator/infrastructure/events/bus.py`
+- Modify: `tests/infrastructure/events/test_bus.py`
+- Modify: `src/orchestrator/runtime/bootstrap.py`
+- Modify: `tests/runtime/test_bootstrap.py`
+- Modify: `src/orchestrator/contracts/runtime.py`
+- Create: `src/orchestrator/runtime/local_runtime.py`
 - Modify: `src/orchestrator/runtime/__init__.py`
 - Create: `tests/runtime/test_local_runtime.py`
 
 **Interfaces:**
-- Consumes: configuration loader, identity repository, security context, discovery coordinator, worker registry, Event Bus, health, snapshot builder.
-- Produces: `LocalRuntime.bootstrap() -> LocalRuntimeSnapshot | None` and correlated V0.1-B events.
+- Preserves: `EventBus.publish(event) -> None`.
+- Adds: `EventDeliveryReport`, `EventDeliveryError`, `EventBus.publish_tracked()`, and `FoundationRuntime.transition_to()`.
+- Produces: `LocalRuntime.bootstrap() -> LocalRuntimeSnapshot | None` and the approved `runtime.local.*` event chain.
 
-- [ ] **Step 1: Write event sequence, causation, degraded, locked, failed-delivery, and no-READY tests**
+**Phase A — Documentation checkpoint in Work**
+
+Before implementation, update the spec and this plan with the final transition,
+delivery, precondition, clock, UUID and EventBus decisions. Self-review both,
+verify the 243-test baseline, run `git diff --check`, commit only these two
+documentation files and confirm a clean working tree.
+
+**Phase B — Foundation contracts in Cline**
+
+- [ ] **Step 1: Write EventDeliveryReport contract tests**
+
+Add deeply immutable contract tests for `event_id`, `subscriber_count`, `attempted_count` and `delivered_count`. Cover:
+
+```text
+0 <= delivered_count <= attempted_count <= subscriber_count
+```
+
+Reject negative or inconsistent counts and unknown fields.
+
+- [ ] **Step 2: Write tracked EventBus tests**
+
+Keep all historical `publish()` tests. Add tests for:
+
+- zero subscribers returning `0/0/0`;
+- all subscribers delivered;
+- first handler failure producing zero delivery;
+- failure after N successful deliveries;
+- exact subscriber, attempted and delivered counts;
+- stop on first failure;
+- remaining handlers not invoked;
+- `EventDeliveryError.report` availability;
+- original handler exception preserved as `__cause__`;
+- arbitrary handler text absent from the delivery report.
+
+`EventDeliveryReport` belongs in `contracts.events`.
+`EventDeliveryError` belongs with `EventBus` in `infrastructure.events.bus`.
+
+- [ ] **Step 3: Write FoundationRuntime transition tests**
+
+Cover the complete table:
+
+```text
+CREATED      -> INITIALIZING
+INITIALIZING -> DEGRADED | LOCKED | FAILED
+DEGRADED     -> LOCKED | FAILED
+same state   -> same state
+ANY          -> READY rejected
+DEGRADED     -> INITIALIZING rejected
+LOCKED       -> any different state rejected
+FAILED       -> any different state rejected
+```
+
+Verify same-state is an idempotent no-op, invalid transitions raise `RuntimeError`, and existing bootstrap behavior uses `transition_to()`. Review that no direct `_state` assignment remains outside `__init__` and `transition_to()`.
+
+- [ ] **Step 4: Run foundation RED**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\contracts\test_events.py tests\infrastructure\events\test_bus.py tests\runtime\test_bootstrap.py -v
+```
+
+Confirm failures arise from the missing delivery contract, tracked publication and transition API.
+
+- [ ] **Step 5: Implement foundation contracts minimally**
+
+Preserve `publish()` exactly. Implement `publish_tracked()` in subscriber order. Increment attempted immediately before invocation and delivered only after success. On first failure, stop and raise `EventDeliveryError(report) from original_error`. Cero subscribers is successful and is not an effective dispatch.
+
+Implement `FoundationRuntime.transition_to()` as the sole state mutation owner after construction. Replace every internal direct assignment in bootstrap paths with this method. Do not add recovery or a path to `READY`.
+
+- [ ] **Step 6: Run foundation GREEN**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\contracts\test_events.py tests\infrastructure\events\test_bus.py tests\runtime\test_bootstrap.py -v
+git diff --check
+```
+
+- [ ] **Step 7: Phase C — Work checkpoint before LocalRuntime**
+
+Work independently reviews:
+
+- historical `publish()` compatibility;
+- exact delivery counts and stop-on-first-failure;
+- partial versus zero delivery;
+- immutable reports and chained cause;
+- complete transition table;
+- `DEGRADED -> FAILED` and `DEGRADED -> LOCKED`;
+- terminal `LOCKED` and `FAILED`;
+- `READY` rejection;
+- absence of direct state writes outside the owner.
+
+Do not run a full suite at this checkpoint without a concrete reason. If a contract mismatch appears, stop and return to Chat before LocalRuntime.
+
+**Phase D — LocalRuntime in Cline**
+
+- [ ] **Step 8: Write LocalRuntime RED tests**
+
+Define `LocalRuntimeFailureCode` in `contracts.runtime` with exactly:
+
+```text
+SECURITY_INTEGRITY_FAILED
+WORKER_CONTINUITY_FAILED
+DISCOVERY_INCOMPLETE
+DISCOVERY_CONFIGURATION_FAILED
+EVENT_PUBLICATION_FAILED
+PERSISTENCE_FAILED
+UNEXPECTED_RUNTIME_FAILURE
+```
+
+Write tests first for the constructor without an external EventBus and for the exact bootstrap signature accepting `Identity`, `SecurityContext`, display name and fingerprint string.
+
+Cover successful order, one explicit `identity_to_snapshot()` conversion, one idempotent `register()` call before discovery, complete report, builder call, Worker update, returned snapshot and final `INITIALIZING` state.
+
+Every LocalRuntime event must assert:
+
+```text
+source = "orchestrator.runtime.local"
+provenance = {"component": "local_runtime"}
+priority = 100
+timestamp = aware UTC clock() result
+```
+
+Cover exact payloads for all eight approved event types. Verify a fresh provenance dict per event.
+
+Causality tests must cover:
+
+- first factory call creates correlation ID;
+- one later factory call per event actually constructed;
+- first causation ID equals correlation ID;
+- effective delivery advances `_last_event_id`;
+- zero subscribers succeeds without advancing it;
+- partial delivery advances it to the partially delivered event;
+- zero-delivery failure preserves the previous cause;
+- no causation crosses independent boots.
+
+- [ ] **Step 9: Add failure injection and Two-Boot tests**
+
+Cover at least:
+
+1. invalid security integrity -> `LOCKED`;
+2. `WorkerContinuityError` -> `LOCKED`;
+3. discovery configuration error -> `FAILED`;
+4. required collector unsupported;
+5. required collector failed;
+6. `IncompleteDiscoveryError` -> `DEGRADED`;
+7. builder or persistence I/O failure -> `FAILED`;
+8. publication failure on `bootstrap.started`;
+9. publication failure after Worker resolution;
+10. partial delivery;
+11. zero-delivery error;
+12. failure of `runtime.local.failed`;
+13. unexpected runtime exception;
+14. zero subscribers successful publication;
+15. naive and non-UTC clock results;
+16. failure of `runtime.local.degraded` escalating `DEGRADED -> FAILED`;
+17. failure of `runtime.local.locked` preserving `LOCKED` without another terminal event.
+
+Each case verifies state, return value, permitted effects, event chain, persistence and absence of `READY`.
+
+For invalid bootstrap precondition in `CREATED`, `DEGRADED`, `LOCKED` and `FAILED`, assert `RuntimeError` before UUID, clock, event, registry, discovery, builder or state changes.
+
+The Two-Boot test uses two independent runtime instances with shared Worker persistence and the same system `Identity`. Assert stable worker IDs, one persisted Worker, fresh correlation and event IDs, isolated causal chains and no `READY`. Snapshots and content references may differ.
+
+- [ ] **Step 10: Run LocalRuntime RED**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\runtime\test_local_runtime.py -v
+```
+
+Confirm failure is the missing `LocalRuntime` and approved behavior, while foundation-specific tests remain green.
+
+- [ ] **Step 11: Implement LocalRuntime minimally**
+
+Use:
 
 ```python
-async def test_local_runtime_emits_correlated_causal_sequence(runtime, received) -> None:
-    snapshot = await runtime.bootstrap()
-    assert snapshot is not None
-    assert {event.correlation_id for event in received} == {runtime.correlation_id}
-    assert all(
-        current.causation_id == previous.event_id
-        for previous, current in pairwise(received)
-    )
-    assert runtime.state is SystemState.INITIALIZING
+class LocalRuntime:
+    def __init__(
+        self,
+        *,
+        foundation_runtime: FoundationRuntime,
+        worker_registry: WorkerRegistry,
+        discovery_factory: Callable[[Worker], DiscoveryCoordinator],
+        clock: Callable[[], datetime],
+        event_id_factory: Callable[[], UUID],
+    ) -> None:
+        ...
 
-
-async def test_corrupt_identity_locks_without_regeneration(runtime_with_corruption) -> None:
-    assert await runtime_with_corruption.bootstrap() is None
-    assert runtime_with_corruption.state is SystemState.LOCKED
-
-
-async def test_partial_event_delivery_failure_is_not_success(
-    runtime_with_failing_event_bus,
-) -> None:
-    with pytest.raises(RuntimeError):
-        await runtime_with_failing_event_bus.bootstrap()
-    assert runtime_with_failing_event_bus.state is SystemState.FAILED
+    async def bootstrap(
+        self,
+        *,
+        system_identity: Identity,
+        security_context: SecurityContext,
+        worker_display_name: str,
+        fingerprint: str,
+    ) -> LocalRuntimeSnapshot | None:
+        ...
 ```
 
-- [ ] **Step 2: Run RED**
+Use only `foundation_runtime.event_bus.publish_tracked()` and
+`foundation_runtime.transition_to()`. Never access `_state`. Validate the
+`INITIALIZING` precondition before any effect. Convert identity once, resolve
+Worker before discovery and publish events in the exact spec order.
+
+An event is effectively dispatched iff delivered count is greater than zero.
+Cero subscribers continues without changing `_last_event_id`. Event publication
+failure transitions to `FAILED` where permitted and allows one
+`runtime.local.failed` attempt. A failed `runtime.local.locked` publication keeps
+`LOCKED` and triggers no second terminal event.
+
+Publish `runtime.local.discovery.completed` for partial reports before the
+builder. Map `IncompleteDiscoveryError` to `DEGRADED` and return `None`. Keep
+persistence already completed on later failure; do not retry or roll back.
+
+- [ ] **Step 12: Run LocalRuntime GREEN and refactor**
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest tests\runtime\test_local_runtime.py -v
+.\.venv\Scripts\python.exe -m pytest tests\runtime\test_local_runtime.py tests\contracts\test_events.py tests\infrastructure\events\test_bus.py tests\runtime\test_bootstrap.py -v
+git diff --check
 ```
 
-- [ ] **Step 3: Implement the state machine and event chain**
+Review that no task creates `READY`, elevates trust, changes `Event.causation_id`,
+modifies `CollectionResult`, modifies `LocalRuntimeSnapshot`, changes
+`WorkerRegistry.register()`, retries work, or creates a second state machine.
 
-`LocalRuntime` starts `CREATED`, transitions once to `INITIALIZING`, and emits the spec event names through the V0.1-A `EventBus`. It updates `_last_event_id` only after successful publication. Collector failures produce `runtime.local.degraded`; fatal runtime failures produce `runtime.local.failed`; identity integrity or security compromise produces `security.integrity.failed` and `LOCKED`. No branch assigns `SystemState.READY`.
-
-Use injected repositories, collectors, clock, and UUID factory so tests contain no host dependency.
-
-- [ ] **Step 4: Run GREEN and full suite**
+- [ ] **Step 13: Phase E — Work final verification and commit**
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest tests\runtime\test_local_runtime.py -v
+.\.venv\Scripts\python.exe -m pytest tests\runtime\test_local_runtime.py tests\contracts\test_events.py tests\infrastructure\events\test_bus.py tests\runtime\test_bootstrap.py -v
 .\.venv\Scripts\python.exe -m pytest -q
-```
-
-- [ ] **Step 5: Commit**
-
-```powershell
-git add src/orchestrator/runtime tests/runtime/test_local_runtime.py
+git diff --check
+git add src/orchestrator/contracts/events.py src/orchestrator/contracts/runtime.py src/orchestrator/infrastructure/events/bus.py src/orchestrator/runtime/bootstrap.py src/orchestrator/runtime/local_runtime.py src/orchestrator/runtime/__init__.py tests/contracts/test_events.py tests/infrastructure/events/test_bus.py tests/runtime/test_bootstrap.py tests/runtime/test_local_runtime.py
 git diff --cached --check
 git commit -m "feat: bootstrap local runtime"
 ```
 
 ---
+
 
 ### Task 13: Two-Boot Test and Failure-Injection Gate
 
@@ -1144,8 +1335,11 @@ assert first.worker.worker_id == second.worker.worker_id
 assert first.worker.identity.identity_id == second.worker.identity.identity_id
 assert first.created_at < second.created_at
 assert len(LocalWorkerRegistry(tmp_path / "workers.json").list()) == 1
-assert second.worker.trust_state is TrustState.VERIFIED
+assert second.worker.trust_state is first.worker.trust_state
 ```
+
+The second boot must preserve the persisted Worker's trust state. Neither
+`register()` nor bootstrap elevates trust automatically.
 
 - [ ] **Step 3: Write the failure-injection matrix**
 
@@ -1198,7 +1392,7 @@ Run:
 .\.venv\Scripts\python.exe -m pytest tests\integration -v
 ```
 
-Expected before final wiring corrections: failures identify missing fixture assembly or public factory exports. Add these public factories in `src/orchestrator/runtime/local.py`; do not alter domain rules to make fixtures pass:
+Expected before final wiring corrections: failures identify missing fixture assembly or public factory exports. Add these public factories in `src/orchestrator/runtime/local_runtime.py`; do not alter domain rules to make fixtures pass:
 
 ```python
 def build_default_windows_coordinator(
@@ -1236,7 +1430,7 @@ Expected:
 - [ ] **Step 7: Commit the gate**
 
 ```powershell
-git add pyproject.toml src/orchestrator/runtime/local.py tests/integration
+git add pyproject.toml src/orchestrator/runtime/local_runtime.py tests/integration
 git diff --cached --check
 git commit -m "test: verify local runtime continuity and failures"
 ```
