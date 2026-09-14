@@ -151,3 +151,29 @@ def test_runtime_stores_only_normalized_first_version_line() -> None:
     assert python.version == "Python 3.14.6"
     assert "TOP_SECRET" not in snapshot.model_dump_json()
     assert "diagnostic secret" not in snapshot.model_dump_json()
+
+
+def test_runtime_command_shim_failure_keeps_observation_without_version() -> None:
+    class MissingShimRunner:
+        def run(
+            self,
+            command_id: str,
+            arguments: tuple[str, ...] = (),
+        ) -> CommandResult:
+            raise FileNotFoundError(command_id)
+
+    collector = WindowsRuntimeCollector(
+        lambda name: "C:/Program Files/nodejs/npm.CMD" if name == "npm" else None,
+        MissingShimRunner(),
+        clock=fixed_clock,
+    )
+
+    snapshot = collector.collect()
+
+    npm = next(item for item in snapshot.runtimes if item.name == "npm")
+    assert npm.available is True
+    assert npm.path == "C:/Program Files/nodejs/npm.CMD"
+    assert npm.version is None
+    assert npm.evidence[0].normalized_value is True
+    assert npm.evidence[1].normalized_value is None
+    assert npm.evidence[1].confidence == 0.25

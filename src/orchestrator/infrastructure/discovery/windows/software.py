@@ -267,7 +267,7 @@ class WindowsRuntimeCollector:
                 definition.command_id,
                 definition.command.arguments,
             )
-        except (CommandTimeoutError, CommandOutputLimitError):
+        except (FileNotFoundError, CommandTimeoutError, CommandOutputLimitError):
             return None
         if result.returncode != 0:
             return None

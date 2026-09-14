@@ -5,10 +5,14 @@ LocalRuntime owns no additional state machine: every state change delegates to
 ``foundation_runtime.event_bus.publish_tracked()``.
 """
 
-from collections.abc import Callable
-from datetime import datetime, timedelta
-from uuid import UUID
+import shutil
+from collections.abc import Callable, Mapping
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from uuid import UUID, uuid4
 
+from orchestrator.config.loader import load_runtime_config
+from orchestrator.config.models import RuntimeConfig
 from orchestrator.contracts.discovery import (
     CollectionStatus,
     DiscoveryReport,
@@ -32,6 +36,25 @@ from orchestrator.discovery.coordinator import (
     DiscoveryCoordinator,
 )
 from orchestrator.infrastructure.events.bus import EventDeliveryError
+from orchestrator.infrastructure.discovery.runner import DiscoveryCommandRunner
+from orchestrator.infrastructure.discovery.windows.environment import (
+    WindowsEnvironmentCollector,
+)
+from orchestrator.infrastructure.discovery.windows.hardware import (
+    WINDOWS_HARDWARE_COMMAND,
+    WindowsHardwareCollector,
+)
+from orchestrator.infrastructure.discovery.windows.resources import (
+    WINDOWS_RESOURCE_COMMAND,
+    WindowsResourceCollector,
+)
+from orchestrator.infrastructure.discovery.windows.software import (
+    RUNTIME_DEFINITIONS,
+    WINDOWS_SOFTWARE_COMMAND,
+    WindowsRuntimeCollector,
+    WindowsSoftwareCollector,
+)
+from orchestrator.infrastructure.persistence.workers import LocalWorkerRegistry
 from orchestrator.runtime.bootstrap import FoundationRuntime
 from orchestrator.runtime.local_snapshot import (
     IncompleteDiscoveryError,
@@ -315,3 +338,57 @@ class LocalRuntime:
             )
         except Exception:
             pass
+
+
+def utc_clock() -> datetime:
+    """Return the current UTC time as the local runtime default clock."""
+    return datetime.now(timezone.utc)
+
+
+def build_default_windows_coordinator(config: RuntimeConfig) -> DiscoveryCoordinator:
+    """Build the five read-only Windows collectors behind one fixed runner."""
+    runner = DiscoveryCommandRunner(
+        specs={
+            "windows-hardware": WINDOWS_HARDWARE_COMMAND,
+            "windows-software": WINDOWS_SOFTWARE_COMMAND,
+            "windows-resources": WINDOWS_RESOURCE_COMMAND,
+            **{
+                definition.command_id: definition.command
+                for definition in RUNTIME_DEFINITIONS
+            },
+        },
+        max_output_chars=config.discovery.max_output_chars,
+    )
+    return DiscoveryCoordinator(
+        config=config.discovery,
+        environment=WindowsEnvironmentCollector(clock=utc_clock),
+        hardware=WindowsHardwareCollector(runner, clock=utc_clock),
+        software=WindowsSoftwareCollector(runner, clock=utc_clock),
+        runtime=WindowsRuntimeCollector(shutil.which, runner, clock=utc_clock),
+        resources=WindowsResourceCollector(runner, clock=utc_clock),
+        clock=utc_clock,
+    )
+
+
+def build_local_runtime(
+    *,
+    config_path: Path | None = None,
+    environ: Mapping[str, str] | None = None,
+    overrides: Mapping[str, object] | None = None,
+) -> LocalRuntime:
+    """Load validated configuration and wire local persistence and discovery."""
+    config = load_runtime_config(
+        config_path=config_path,
+        environ=environ or {},
+        overrides=overrides or {},
+    )
+    foundation = FoundationRuntime()
+    foundation.transition_to(SystemState.INITIALIZING)
+    coordinator = build_default_windows_coordinator(config)
+    return LocalRuntime(
+        foundation_runtime=foundation,
+        worker_registry=LocalWorkerRegistry(config.state_directory / "workers.json"),
+        discovery_factory=lambda worker: coordinator,
+        clock=utc_clock,
+        event_id_factory=uuid4,
+    )
