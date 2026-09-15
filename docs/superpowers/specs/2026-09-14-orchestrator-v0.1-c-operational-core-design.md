@@ -64,7 +64,7 @@ Se conservan sin cambiar significado:
 - `Event`, `EventBus.publish()` y `EventBus.publish_tracked()`;
 - `LocalRuntime` y `LocalRuntimeSnapshot` como producto del bootstrap local.
 
-V0.1-C añade contratos operacionales separados. `CapabilityRecordStatus` no sustituye ni amplía `CapabilityState`; una capa de ingestión transforma `CapabilityObservation` en estado operacional. `FoundationRuntime` continúa como único owner de `SystemState`. Su tabla se extiende sólo con:
+V0.1-C añade contratos operacionales separados. `CapabilityRecordStatus` no sustituye ni amplía `CapabilityState`; una capa de ingestión consume el `LocalRuntimeSnapshot` completo y transforma sus hechos en estado operacional. `FoundationRuntime` continúa como único owner de `SystemState`. Su tabla se extiende sólo con:
 
 ```text
 INITIALIZING -> READY
@@ -177,7 +177,7 @@ editor.vscode
 container.docker
 ```
 
-Un path ejecutable identifica un provider, nunca la capability. Una capability puede tener varios providers, pero cada `CapabilityRecord` representa un par `(worker_id, capability_id, provider_reference)`.
+Un path ejecutable identifica un provider, nunca la capability. Una capability puede tener varios providers, pero cada `CapabilityRecord` representa la terna `(worker_id, capability_id, provider_reference)`.
 
 `CapabilityRecordStatus` contiene exactamente:
 
@@ -189,6 +189,45 @@ Un path ejecutable identifica un provider, nunca la capability. Una capability p
 - `REVOKED`.
 
 No contiene `AUTHORIZED`. `REVOKED` significa revocación explícita de eligibility para qualification, no revocación de autorización de ejecución.
+
+### Ingestión desde V0.1-B
+
+`CapabilityObservationIngestor` consume un `LocalRuntimeSnapshot` completo. `LocalRuntimeSnapshot.capabilities` conserva el resumen histórico de V0.1-B, pero no es la única autoridad de identidad de providers: V0.1-B consolida Node.js y npm en `javascript_runtime` y esa vista ya no permite separarlos. V0.1-C usa los `RuntimeObservation` originales para evitar pérdida de información y no modifica ningún contrato de V0.1-B.
+
+El mapping exacto es:
+
+```text
+RuntimeObservation.name  CapabilityRecord.capability_id
+Python                   runtime.python
+Git                      vcs.git
+PowerShell               shell.powershell
+Node.js                   runtime.node
+npm                       runtime.npm
+VS Code                   editor.vscode
+Docker                    container.docker
+
+EnvironmentSnapshot      os.windows
+bootstrap state directory storage.local
+```
+
+Para runtimes, cada observación produce su propio record y provider. `available=True` con versión produce `OBSERVED`; `available=True` sin versión produce `DEGRADED/OBSERVATION_INCOMPLETE`; `available=False` produce `UNAVAILABLE/OBSERVATION_UNAVAILABLE`. Node.js y npm nunca se vuelven a consolidar dentro del registry.
+
+`os.windows` queda `OBSERVED` sólo cuando `EnvironmentSnapshot.os_name`, normalizado sin distinguir mayúsculas, es `Windows`; cualquier otro valor produce `UNAVAILABLE/OBSERVATION_UNAVAILABLE`. `storage.local` queda inicialmente `OBSERVED` cuando el bootstrap local terminó y su directorio de estado configurado fue usado por la persistencia de continuidad; esto sólo observa el provider. El probe posterior de qualification demuestra create/read/delete, cleanup y espacio libre.
+
+Un provider runtime presente usa un `provider_reference` `sha256:` derivado del nombre y path normalizados; su `provider_fingerprint` incorpora además versión y arquitectura. Así un cambio de versión conserva la identidad del provider y dispara requalification, mientras un cambio de path crea una nueva identidad de provider. Un runtime ausente usa una referencia lógica estable `runtime:<normalized-name>:unavailable` y `provider_fingerprint=None`. El provider de `storage.local` usa un digest del path canónico, nunca el path personal en texto. Evidence conserva provenance y hechos sanitizados sin exponer paths personales completos.
+
+La ingestión sólo puede asignar como estado nuevo `OBSERVED`, `DEGRADED` o `UNAVAILABLE` bajo optimistic concurrency. Puede refrescar campos factuales de un record `QUALIFIED` o `REVOKED` preservando su estado según las reglas siguientes. Nunca produce `QUALIFICATION_PENDING`, `QUALIFIED` o `REVOKED`, nunca limpia una revocación y nunca ejecuta probes.
+
+Al combinar una observación con estado ya persistido:
+
+- un record `REVOKED` conserva status y failure code; sólo actualiza los hechos observados y nunca se recupera implícitamente;
+- un record con claim `QUALIFICATION_PENDING` vigente no es sobrescrito por ingestión;
+- un record `QUALIFIED` conserva qualification cuando provider, dependency y Worker fingerprints siguen vigentes; actualiza `observed_at`, evidence y revision;
+- si cualquiera de esos fingerprints cambió, el record deja de ser efectivamente fresh, adopta el estado observado correspondiente y limpia los campos de qualification;
+- cuando un provider previamente conocido deja de aparecer en el conjunto completo de runtimes, su record cambia a `UNAVAILABLE/OBSERVATION_UNAVAILABLE`;
+- un provider nuevo crea un record independiente, sin borrar el historial del provider anterior.
+
+Readiness sólo considera providers presentes en el conjunto de observación actual. Un record histórico `QUALIFIED` cuyo provider ya no está presente nunca satisface una capability required.
 
 ### EvidenceEntry
 
@@ -215,7 +254,7 @@ CapabilityRecord
   worker_id: UUID
   status: CapabilityRecordStatus
   provider_reference: str
-  provider_fingerprint: str
+  provider_fingerprint: str | None
   observed_at: datetime
   qualified_at: datetime | None
   valid_until: datetime | None
@@ -231,9 +270,10 @@ CapabilityRecord
 Invariantes:
 
 - `revision >= 1`;
-- `QUALIFIED` exige `qualified_at`, `valid_until` y profile version;
+- `QUALIFIED` exige `provider_fingerprint`, `qualified_at`, `valid_until` y profile version;
 - `valid_until > qualified_at`;
 - estados distintos de `QUALIFIED` tienen `qualified_at`, `valid_until` y profile version en `None`;
+- `provider_fingerprint=None` sólo es válido cuando no existe un provider utilizable;
 - `REVOKED`, `DEGRADED` y `UNAVAILABLE` exigen `failure_code`;
 - `provider_reference` es una referencia normalizada y no incluye secretos.
 
@@ -261,7 +301,7 @@ CapabilityAssessment
 
 Assessments son append-only y nunca se actualizan ni eliminan para representar el estado actual.
 
-`CapabilityFailureCode` mantiene la taxonomía del registry separada de los probes y contiene `OBSERVATION_UNAVAILABLE`, `QUALIFICATION_FAILED`, `QUALIFICATION_DEGRADED` y `ELIGIBILITY_REVOKED`. El assessment conserva los `ProbeResult` que explican el detalle técnico; no copia arbitrariamente un código de probe al estado actual.
+`CapabilityFailureCode` mantiene la taxonomía del registry separada de los probes y contiene `OBSERVATION_INCOMPLETE`, `OBSERVATION_UNAVAILABLE`, `QUALIFICATION_FAILED`, `QUALIFICATION_DEGRADED` y `ELIGIBILITY_REVOKED`. El assessment conserva los `ProbeResult` que explican el detalle técnico; no copia arbitrariamente un código de probe al estado actual.
 
 ### OperationalProfile
 
@@ -323,7 +363,7 @@ La consulta no muta el record. Un valor expirado deja de contar para readiness a
 
 ### Responsabilidad
 
-Qualification demuestra que una capability funciona bajo probes aprobados, reproducibles y no destructivos. El engine selecciona un `QualificationProfile`, obtiene un claim, ejecuta probes a través del runner, aplica una policy determinista y persiste run, results, assessment y record actual en una UoW.
+Qualification demuestra que una capability funciona bajo probes aprobados, reproducibles y no destructivos. El engine selecciona un `QualificationProfile`, obtiene un claim, ejecuta probes a través del runner, aplica una policy determinista y persiste run, results, assessment y record actual mediante UoWs breves con ownership verificado.
 
 No crea autorización ni ejecuta tareas del usuario.
 
@@ -342,9 +382,10 @@ QualificationRun
   lease_expires_at: datetime
   probe_result_ids: tuple[UUID, ...]
   failure_code: CapabilityFailureCode | None
+  revision: int
 ```
 
-`QualificationRunStatus` contiene `CLAIMED`, `RUNNING`, `COMPLETED`, `FAILED` y `ABANDONED`. `CLAIMED` y `RUNNING` no tienen `completed_at`; los estados terminales sí. Un run terminal no vuelve a estado activo.
+`QualificationRunStatus` contiene `CLAIMED`, `RUNNING`, `COMPLETED`, `FAILED` y `ABANDONED`. `CLAIMED` y `RUNNING` no tienen `completed_at`; los estados terminales sí. `revision >= 1` y cada cambio de status o lease exige expected revision. Un run terminal no vuelve a estado activo.
 
 ### QualificationProfile y ProbeDefinition
 
@@ -358,6 +399,7 @@ QualificationProfile
   dependency_requirements: tuple[str, ...]
   operational_thresholds: tuple[ThresholdEntry, ...]
   provider_constraints: tuple[ProviderConstraint, ...]
+  optional_failure_effect: OptionalFailureEffect
 
 ProbeDefinition
   probe_id: str
@@ -371,7 +413,7 @@ ProbeDefinition
   environment_policy: str
 ```
 
-`ttl_seconds > 0`; required y optional no se solapan ni contienen duplicados. `ProbeDefinition` es declarativa: no contiene funciones, comandos libres ni objetos ejecutables. `command_id` referencia una entrada allowlisted del adaptador.
+`ttl_seconds > 0`; required y optional no se solapan ni contienen duplicados. `OptionalFailureEffect` contiene `IGNORE` y `DEGRADE`. `ProbeDefinition` es declarativa: no contiene funciones, comandos libres ni objetos ejecutables. `command_id` referencia una entrada allowlisted del adaptador.
 
 `ThresholdEntry` y `ProviderConstraint` son pares tipados de `key` y valor escalar. Las claves admitidas son validadas por el perfil concreto; claves desconocidas fallan configuración.
 
@@ -411,7 +453,7 @@ V0.1-C no afirma un límite de child processes impuesto por el sistema operativo
 
 `MinimalProbeEnvironmentPolicy` no hereda `os.environ` completo. En Windows sólo puede copiar, cuando el probe lo declara necesario, `PATH`, `SYSTEMROOT`, `WINDIR`, `TEMP`, `TMP` y `PATHEXT`. El adaptador rechaza tokens, API keys, credenciales y variables no allowlisted.
 
-Un provider `.CMD` presente que no pueda invocarse con el runner seguro produce `PASS` en presence y `UNSUPPORTED` en version. No se convierte automáticamente en `FAIL`; la policy del profile decide el assessment.
+Un provider `.CMD` presente que no pueda invocarse con el runner seguro produce `PASS` en presence y `UNSUPPORTED` en version. Un profile que admita qualification por presencia declara el probe de version como optional; un probe required nunca queda satisfecho por `UNSUPPORTED`.
 
 ### Mutaciones controladas
 
@@ -460,12 +502,21 @@ Decisiones nunca dependen del texto de una excepción. Discovery failure, probe 
 `DeterministicQualificationPolicy` produce el mismo resultado para el mismo profile, provider/dependency fingerprints y conjunto canónico de results.
 
 - todos los required probes deben ser `PASS` para `QUALIFIED`;
-- required `FAIL`, `TIMEOUT` o `ERROR` produce `DEGRADED` o `UNAVAILABLE` según el failure code explícito del profile;
-- required `UNSUPPORTED` sólo permite `QUALIFIED` cuando el profile marca ese probe como satisfacible mediante una alternativa required que pasó; de otro modo produce `DEGRADED`;
-- fallos optional producen `DEGRADED` sólo si el profile lo declara; en caso contrario preservan `QUALIFIED` y quedan en evidence;
+- `EXECUTABLE_NOT_FOUND` en el probe required de presence produce `UNAVAILABLE`;
+- cualquier otro required `FAIL`, `UNSUPPORTED`, `TIMEOUT` o `ERROR` produce `DEGRADED`;
+- un resultado no-PASS en probes optional produce `DEGRADED` cuando `optional_failure_effect=DEGRADE`; con `IGNORE`, preserva `QUALIFIED` y queda en evidence;
 - un record `REVOKED` permanece `REVOKED` sin ejecutar probes.
 
-El engine persiste primero `QUALIFICATION_PENDING`, después el run y results, el assessment append-only y finalmente el record resultante en una transacción. Si la transacción falla no queda una qualification parcial visible.
+El engine no mantiene una transacción PostgreSQL abierta durante la ejecución de procesos externos. El flujo exacto es:
+
+1. en una primera UoW, adquirir el claim, crear `QualificationRun(CLAIMED)`, actualizar el record a `QUALIFICATION_PENDING` y hacer commit;
+2. ejecutar los probes fuera de esa transacción, una invocación a la vez, renovando el lease mediante transacciones cortas cuando sea necesario;
+3. en una segunda UoW, bloquear y verificar que `qualification_run_id` conserva el claim y que el lease sigue vigente;
+4. en esa UoW, persistir los `ProbeResult`, el assessment append-only, el record resultante y `QualificationRun(COMPLETED)`, y hacer commit;
+5. un conjunto válido de probe results cierra el run como `COMPLETED`, incluso si el assessment resulta `DEGRADED` o `UNAVAILABLE`;
+6. una excepción interna del engine o runner cierra el run como `FAILED/QUALIFICATION_FAILED` mediante una UoW corta; si PostgreSQL impide registrar ese cierre, el claim expira y la reconciliación posterior lo marca `ABANDONED`.
+
+Un run que perdió su claim o cuyo lease venció no puede persistir results, assessments ni estado actual. El rollback de cualquiera de las UoW evita estados parciales dentro de esa etapa; el estado `QUALIFICATION_PENDING` visible entre etapas representa deliberadamente trabajo en curso o recuperable.
 
 ### Requalification y lease
 
@@ -478,7 +529,7 @@ Triggers válidos:
 - solicitud explícita;
 - estado previo `DEGRADED`.
 
-No se requalifica por cada request. El repositorio adquiere un claim por `(worker_id, capability_id, provider_reference)` usando row locking, `qualification_run_id` y `lease_expires_at`. Un claim vigente impide un segundo run. Un claim vencido puede reemplazarse atómicamente; el run anterior queda registrado como abandonado y no puede publicar un assessment posterior.
+No se requalifica por cada request. El repositorio adquiere un claim por `(worker_id, capability_id, provider_reference)` usando row locking, `qualification_run_id` y `lease_expires_at`. Un claim vigente impide un segundo run. Un claim vencido puede reemplazarse atómicamente; el run anterior queda registrado como `ABANDONED` y no puede publicar results ni assessments posteriores. Cada finalización vuelve a comprobar la propiedad y vigencia del claim dentro de la misma transacción que persiste el resultado.
 
 ## C4 — Integrated Operational Verification
 
@@ -490,7 +541,45 @@ El verifier lee estado, ejecuta checks aprobados, recoge evidence y construye/pe
 VERIFY != REPAIR
 ```
 
-Una evaluación obtiene un claim PostgreSQL para `(system_identity_id, worker_id)` con `readiness_run_id` y `lease_expires_at`. Sólo una evaluación vigente opera sobre ese par. Un lease vencido se recupera como en qualification, sin reutilizar resultados incompletos.
+La ejecución concurrente se representa mediante:
+
+```text
+ReadinessEvaluationRecord
+  readiness_run_id: UUID
+  system_identity_id: UUID
+  worker_id: UUID
+  operational_profile_id: str
+  operational_profile_version: str
+  status: ReadinessEvaluationStatus
+  started_at: datetime
+  completed_at: datetime | None
+  lease_expires_at: datetime
+  report_id: UUID | None
+  failure_code: ReadinessEvaluationFailureCode | None
+  revision: int
+```
+
+`ReadinessEvaluationStatus` contiene `CLAIMED`, `RUNNING`, `COMPLETED`, `FAILED` y `ABANDONED`. `ReadinessEvaluationFailureCode` contiene `LEASE_EXPIRED`, `PERSISTENCE_FAILED` y `EVALUATION_FAILED`. Los estados activos no tienen `completed_at`, `report_id` ni failure code; `COMPLETED` exige los dos primeros y mantiene failure code en `None`; `FAILED` y `ABANDONED` exigen `completed_at` y failure code, y no publican un report. `revision >= 1`, cada cambio exige expected revision y un estado terminal no vuelve a estado activo.
+
+La conectividad PostgreSQL se comprueba antes de intentar adquirir el claim operacional. Si la base no está disponible, el verifier construye un `OperationalReadinessReport(NOT_READY)` transitorio. Evalúa los checks locales que no dependen de PostgreSQL; `database_connectivity`, `database_schema`, `persistence_integrity`, `required_capabilities` y `qualification_freshness` quedan `FAIL/DATABASE_UNREACHABLE`. Los checks optional dependientes de PostgreSQL quedan `WARNING/DATABASE_UNREACHABLE`.
+
+El verifier publica `operational.readiness.unavailable` mediante EventBus y logging sanitizado, con source `orchestrator.runtime.readiness`, priority 100 y payload escalar exacto:
+
+```text
+report_id: str
+worker_id: str
+failure_code: "DATABASE_UNREACHABLE"
+```
+
+Después retorna sin invocar el Ready Gate. Ese report no se presenta como persistido ni puede autorizar una transición. Esta es la única excepción inevitable a la persistencia histórica: no se afirma que PostgreSQL guardó evidence mientras PostgreSQL estaba inaccesible. Si publicar el evento falla, el estado permanece `INITIALIZING`, se escribe un log sanitizado una sola vez y no se intenta otro evento terminal.
+
+Con PostgreSQL disponible, la evaluación usa transacciones cortas:
+
+1. una UoW adquiere y persiste un claim por `(system_identity_id, worker_id)` con `readiness_run_id` y `lease_expires_at`, y hace commit;
+2. los checks se ejecutan fuera de esa transacción, usando transacciones propias de sólo lectura o rollback cuando corresponda;
+3. una UoW final bloquea y verifica la propiedad y vigencia del claim, persiste report, checks y evidence, marca la evaluación completa y hace commit.
+
+Sólo una evaluación vigente opera sobre ese par. Un lease vencido se reemplaza atómicamente, la evaluación anterior queda `ABANDONED` y sus resultados no pueden persistirse. El coordinador sólo invoca el Ready Gate después de confirmar que el `report_id` existe en `ReadinessRepository`.
 
 ### ReadinessCheck
 
@@ -504,7 +593,7 @@ ReadinessCheck
   evidence: tuple[EvidenceEntry, ...]
 ```
 
-`ReadinessCheckStatus` contiene `PASS`, `FAIL` y `WARNING`. `PASS` exige `failure_code=None`; `FAIL` y `WARNING` exigen un código. El campo se llama `requirement`, no severity.
+`ReadinessCheckStatus` contiene `PASS`, `FAIL` y `WARNING`. `PASS` exige `failure_code=None`; `FAIL` y `WARNING` exigen un código. Un check `REQUIRED` sólo admite `PASS` o `FAIL`; un check `OPTIONAL` sólo admite `PASS` o `WARNING`. El campo se llama `requirement`, no severity.
 
 Los check IDs obligatorios son:
 
@@ -519,6 +608,8 @@ Los check IDs obligatorios son:
 - `worker_health`;
 - `event_pipeline`;
 - `configuration_integrity`.
+
+Los once checks anteriores se evalúan siempre y tienen `requirement=REQUIRED`. Cada capability `OPTIONAL` del `OperationalProfile` añade un check determinista `optional_capability.<capability_id>` con `requirement=OPTIONAL`. No se aceptan otros check IDs dinámicos.
 
 `ReadinessFailureCode` contiene exactamente:
 
@@ -549,10 +640,11 @@ OperationalReadinessPolicy
   qualification_freshness_required: bool
   thresholds: tuple[ThresholdEntry, ...]
   compatible_profiles: tuple[ProfileReference, ...]
+  optional_capability_check_prefix: str
   require_audit_subscriber: bool
 ```
 
-`report_ttl_seconds > 0`. `ProfileReference` contiene `profile_id` y `profile_version`. El policy inicial exige los once check IDs fijados, acepta `HEALTHY` y `WARNING`, usa `EXACT_REVISION`, exige qualification fresh y no requiere subscriber de auditoría; por eso cero subscribers no bloquea por sí mismo. IDs, thresholds o profiles desconocidos fallan configuración sin defaults silenciosos.
+`report_ttl_seconds > 0`. `ProfileReference` contiene `profile_id` y `profile_version`. El policy inicial exige los once check IDs fijados, usa el prefijo `optional_capability.`, acepta `HEALTHY` y `WARNING`, usa `EXACT_REVISION`, exige qualification fresh y no requiere subscriber de auditoría; por eso cero subscribers no bloquea por sí mismo. IDs, thresholds o profiles desconocidos fallan configuración sin defaults silenciosos.
 
 ### OperationalReadinessReport
 
@@ -574,13 +666,13 @@ OperationalReadinessReport
   evidence: tuple[EvidenceEntry, ...]
 ```
 
-`OperationalReadinessStatus` contiene `READY_ELIGIBLE`, `READY_WITH_WARNINGS` y `NOT_READY`. `valid_until > evaluation_completed_at >= evaluation_started_at`. Checks se ordenan por `check_id`; blockers y warnings contienen check IDs únicos ordenados.
+`OperationalReadinessStatus` contiene `READY_ELIGIBLE`, `READY_WITH_WARNINGS` y `NOT_READY`. `valid_until > evaluation_completed_at >= evaluation_started_at`. Checks se ordenan por `check_id`; blockers y warnings contienen check IDs únicos ordenados. `blockers` equivale exactamente a los IDs de checks `REQUIRED/FAIL`, y `warnings` equivale exactamente a los IDs de checks `OPTIONAL/WARNING`.
 
 La policy calcula:
 
-- cualquier required `FAIL` -> `NOT_READY` y su ID en blockers;
-- sin blockers y al menos un `WARNING` -> `READY_WITH_WARNINGS`;
-- todos los checks efectivos en `PASS` -> `READY_ELIGIBLE`.
+- cualquier check `REQUIRED` distinto de `PASS` -> `NOT_READY` y su ID en blockers;
+- todos los required en `PASS` y al menos un optional `WARNING` -> `READY_WITH_WARNINGS`;
+- todos los required y optional en `PASS` -> `READY_ELIGIBLE`.
 
 Un report es vigente sólo mientras `now < valid_until` y sus policy/profile versions coinciden con las activas. Consultarlo no lo modifica.
 
@@ -592,13 +684,14 @@ Un report es vigente sólo mientras `now < valid_until` y sus policy/profile ver
 - **database_connectivity:** abre conexión real, inicia transacción, ejecuta lectura y cierra limpiamente. Un puerto TCP abierto no basta.
 - **database_schema:** aplica `EXACT_REVISION`; nunca migra.
 - **persistence_integrity:** verifica repositories/UoW mediante lectura o probe con rollback, sin business data permanente.
-- **required_capabilities:** exige que cada requirement `REQUIRED` tenga un record `QUALIFIED` para un provider válido.
+- **required_capabilities:** exige que cada capability `REQUIRED` tenga un record `QUALIFIED` para un provider válido; no agrega problemas optional.
 - **qualification_freshness:** exige freshness efectiva de cada capability required.
 - **worker_health:** `HEALTHY` y `WARNING` pasan; `DEGRADED` o `CRITICAL` bloquean. `RECOVERING` bloquea en V0.1-C porque aún no representa estabilidad operacional.
 - **event_pipeline:** publica un evento de readiness seguro mediante `publish_tracked`; cero subscribers es entrega técnicamente válida según V0.1-B, pero la configuración puede exigir un subscriber de auditoría. Failure o entrega parcial bloquean.
 - **configuration_integrity:** valida configuración completa, profile IDs/versions, DSN sanitizado, secret reference y allowlists.
+- **optional_capability.<capability_id>:** pasa cuando la capability optional está qualified y fresh; cualquier ausencia, degradación, revocación o expiración produce `WARNING` sin blocker global.
 
-Problemas de capabilities optional producen warnings y no blockers globales. Cualquier exception inesperada de un check se convierte en `FAIL/CHECK_EXECUTION_FAILED`, sin persistir texto arbitrario de la excepción.
+Problemas de capabilities optional producen warnings y no blockers globales. Cualquier exception inesperada de un check required se convierte en `FAIL/CHECK_EXECUTION_FAILED`; en un check optional se convierte en `WARNING/CHECK_EXECUTION_FAILED`. No se persiste texto arbitrario de la excepción.
 
 ## C5 — READY Gate
 
@@ -648,11 +741,13 @@ ReadyTransitionRecord
   provenance: tuple[ProvenanceEntry, ...]
 ```
 
-`ReadyGateOutcome` contiene `GRANTED` y `DENIED`. `GateDenialCode` contiene `REPORT_EXPIRED`, `REPORT_IDENTITY_MISMATCH`, `REPORT_WORKER_MISMATCH`, `POLICY_VERSION_MISMATCH`, `REPORT_NOT_READY` e `INVALID_RUNTIME_STATE`.
+`ReadyGateOutcome` contiene `GRANTED` y `DENIED`. `GateDenialCode` contiene `REPORT_EXPIRED`, `REPORT_IDENTITY_MISMATCH`, `REPORT_WORKER_MISMATCH`, `POLICY_VERSION_MISMATCH`, `REPORT_NOT_READY` e `INVALID_RUNTIME_STATE`. Cuando concurren varios motivos se ordenan exactamente en ese orden declarado.
 
 `ReadyTransitionStatus` contiene `PENDING`, `APPLIED`, `FAILED` y `ABANDONED`. `ReadyTransitionFailureCode` contiene `GRANTED_EVENT_PUBLICATION_FAILED`, `STATE_TRANSITION_FAILED` y `PENDING_FROM_PREVIOUS_BOOT`.
 
-Una decisión `GRANTED` tiene `reason_codes=()`. Una decisión `DENIED` exige al menos un reason code, ordenado y sin duplicados. `evidence_reference` usa `sha256:<64 lowercase hex>` y referencia el report persistido sin duplicar su evidence. `INVALID_RUNTIME_STATE` queda reservado en la taxonomía para auditoría externa; el método público del gate trata ese caso como misuse de API y lanza `RuntimeError` antes de crear una decisión o cualquier otro efecto. Un transition record sólo representa `INITIALIZING -> READY`, comienza `PENDING`, usa optimistic concurrency y es append-only salvo sus campos status, updated time, failure code y revision.
+Una decisión `GRANTED` tiene `reason_codes=()`. Una decisión `DENIED` exige al menos un reason code, ordenado y sin duplicados. `evidence_reference` usa `sha256:<64 lowercase hex>` y referencia el report persistido sin duplicar su evidence. `INVALID_RUNTIME_STATE` queda reservado en la taxonomía para auditoría externa; el método público del gate trata ese caso como misuse de API y lanza `RuntimeError` antes de crear una decisión o cualquier otro efecto.
+
+Un transition record sólo representa `INITIALIZING -> READY`, comienza `PENDING` y usa optimistic concurrency. La fila versionada permite únicamente `PENDING -> APPLIED | FAILED | ABANDONED`; los estados terminales no vuelven a cambiar. Cada actualización incrementa `revision`, actualiza `updated_at` y fija el failure code exigido por `FAILED` o `ABANDONED`. La decisión asociada permanece append-only.
 
 ### Eventos y causalidad
 
@@ -675,7 +770,8 @@ ready_gate.granted | ready_gate.denied
   decision_id: str
   report_id: str
   worker_id: str
-  reason_code: str | None
+  primary_reason_code: str | None
+  reason_code_count: int
 
 runtime.ready
   decision_id: str
@@ -684,27 +780,29 @@ runtime.ready
   operational_profile_id: str
 ```
 
-No incluyen evidence completa, snapshots, exceptions, DSN ni secretos. Cero subscribers es publicación exitosa conforme al EventBus actual. Entrega parcial es fallo.
+En `GRANTED`, `primary_reason_code=None` y `reason_code_count=0`. En `DENIED`, el primary reason es el primer elemento del orden canónico de `reason_codes` y el count conserva su cantidad total. Así el evento mantiene payload escalar sin perder la multiplicidad presente en la decisión persistida.
+
+No incluyen evidence completa, snapshots, exceptions, DSN ni secretos. Cero subscribers es publicación exitosa conforme al EventBus actual. Entrega parcial es fallo. Después de validar la precondición, la decisión y la creación inicial del transition record comparten una lectura UTC del clock; cada evento y cada actualización posterior obtiene su propia lectura UTC. Ningún ID ni timestamp se consume antes de la precondición.
 
 ### Flujo DENIED
 
 El orden exacto es:
 
 1. validar precondición `INITIALIZING`;
-2. leer una vez el reloj y evaluar el report;
+2. leer y validar el timestamp de decisión, y evaluar el report;
 3. en una UoW persistir `ReadyGateDecision(DENIED)` y commit;
 4. publicar `ready_gate.evaluated`;
 5. publicar `ready_gate.denied`;
 6. mantener `INITIALIZING`.
 
-El gate no decide `DEGRADED`, `LOCKED` ni `FAILED`. Un fallo de persistencia impide publicar eventos y se propaga. Un fallo de publicación se registra como incidente operacional en una nueva UoW cuando sea posible, se propaga y no cambia el estado.
+El gate no decide `DEGRADED`, `LOCKED` ni `FAILED`. Un fallo de persistencia impide publicar eventos y se propaga. Ante un fallo de publicación se intenta exactamente una nueva UoW para registrar el incidente y luego se propaga `ReadyGateEventPublicationError`, que conserva `decision_id`, el reporte parcial de entrega y `incident_persisted: bool`; no contiene el texto de la excepción original. Si la UoW del incidente también falla, no hay otro retry y el estado no cambia.
 
 ### Flujo GRANTED
 
 El orden exacto es:
 
 1. validar precondición `INITIALIZING`;
-2. leer una vez el reloj y evaluar el report existente;
+2. leer y validar el timestamp de decisión, y evaluar el report existente;
 3. en una misma UoW persistir `ReadyGateDecision(GRANTED)` y `ReadyTransitionRecord(PENDING)`, y commit;
 4. publicar `ready_gate.evaluated`;
 5. publicar `ready_gate.granted`;
@@ -727,8 +825,9 @@ Cada boot comienza su ciclo operacional desde `INITIALIZING`, verifica PostgreSQ
 Los puertos mínimos son:
 
 - `CapabilityRepository`: get/list/upsert con expected revision y clear revocation;
-- `QualificationRepository`: claims, runs, results y assessments append-only;
-- `ReadinessRepository`: claims, reports y checks append-only;
+- `CapabilityObservationIngestor`: mapping determinista desde `LocalRuntimeSnapshot` a records operacionales;
+- `QualificationRepository`: claims y runs versionados; results y assessments append-only;
+- `ReadinessRepository`: evaluation claims versionados; reports, checks y evidence append-only;
 - `ReadyGateRepository`: decisions append-only y transition records versionados;
 - `OperationalAuditRepository`: incidentes sanitizados append-only;
 - `OperationalUnitOfWorkFactory`: una UoW nueva por operación;
