@@ -408,7 +408,7 @@ ProbeDefinition
   safety_class: ProbeSafetyClass
   command_id: str | None
   timeout_seconds: int
-  max_output_chars: int
+  max_output_bytes: int
   working_directory_policy: str
   environment_policy: str
 ```
@@ -437,6 +437,36 @@ ProbeDefinition
 
 La configuración rechaza combinaciones incompatibles. Los dos probe types con mutación controlada exigen su safety class homóloga.
 
+### Profiles y policy values iniciales
+
+No existe un TTL global de qualification. Cada `QualificationProfile` fija su propio `ttl_seconds`:
+
+| Capability | TTL (seconds) | Required probes | Optional probes | Dependencies | OptionalFailureEffect |
+|---|---:|---|---|---|---|
+| `runtime.python` | 86400 | `runtime.python.presence`, `runtime.python.version`, `runtime.python.runtime_smoke` | ninguno | ninguna | `DEGRADE` sin uso inicial |
+| `vcs.git` | 86400 | `vcs.git.presence`, `vcs.git.version` | ninguno | ninguna | `DEGRADE` sin uso inicial |
+| `shell.powershell` | 86400 | `shell.powershell.presence`, `shell.powershell.version` | ninguno | ninguna | `DEGRADE` sin uso inicial |
+| `storage.local` | 300 | `storage.local.resource_check`, `storage.local.self_cleaning_write` | ninguno | ninguna | `DEGRADE` sin uso inicial |
+| `os.windows` | 86400 | `os.windows.local_observation` | ninguno | ninguna | `DEGRADE` sin uso inicial |
+| `runtime.node` | 3600 | `runtime.node.presence`, `runtime.node.version` | ninguno | ninguna | `DEGRADE` sin uso inicial |
+| `runtime.npm` | 3600 | `runtime.npm.presence` | `runtime.npm.version` | `runtime.node` qualified y fresh en el mismo Worker | `DEGRADE` |
+| `editor.vscode` | 3600 | `editor.vscode.presence` | `editor.vscode.version` | ninguna | `DEGRADE` |
+| `container.docker` | 3600 | `container.docker.presence`, `container.docker.cli_version` | ninguno | ninguna | `DEGRADE` sin uso inicial |
+
+Ninguna capability `REQUIRED` del baseline tiene probes optional. `IGNORE` permanece en el enum para perfiles futuros, pero ningún profile inicial lo usa. Un optional probe no-PASS de npm o VS Code produce capability `DEGRADED`; como ambas capabilities son `OPTIONAL` en el profile X13, readiness emite warning y nunca blocker sólo por ese resultado.
+
+`runtime.python.runtime_smoke` es fijo, predefinido y allowlisted; sólo prueba ejecución local no destructiva del intérprete y nunca acepta código o comandos generados dinámicamente. `os.windows.local_observation` puede usar observación o API aprobada sin subprocess. `container.docker.cli_version` comprueba únicamente el CLI con semántica equivalente a `docker --version`: no requiere daemon, conexión a Docker Engine, Docker Desktop activo ni Docker como requisito global de READY.
+
+Los límites iniciales viven en profiles/policies, no en engines ni runners:
+
+- lease de qualification: 120 seconds;
+- lease de readiness: 120 seconds;
+- timeout estándar de command probes: 5 seconds;
+- timeout del probe PostgreSQL: 10 seconds;
+- captura cruda máxima de `SafeProbeRunner`: 4096 bytes antes de decoding;
+- `diagnostic_excerpt`: máximo 512 characters después de safe decoding y redaction;
+- `storage.local.minimum_free_bytes`: 104857600 bytes, exactamente 100 MiB.
+
 ### SafeProbeRunner
 
 El runner está separado del registry y aplica:
@@ -444,7 +474,9 @@ El runner está separado del registry y aplica:
 - allowlist por `command_id`;
 - argumentos como secuencia, nunca texto de shell arbitrario;
 - `shell=False`, sin elevación y sin fallback automático a `cmd.exe /c`;
-- timeout obligatorio y output acotado;
+- timeout obligatorio: 5 seconds para command probes estándar y 10 seconds para el probe PostgreSQL;
+- captura cruda acotada a `max_output_bytes=4096` antes de decoding;
+- extracto diagnóstico separado, sanitizado y acotado a 512 characters;
 - working directory controlado;
 - environment construido por policy;
 - una invocación de probe a la vez por runner.
@@ -457,7 +489,7 @@ Un provider `.CMD` presente que no pueda invocarse con el runner seguro produce 
 
 ### Mutaciones controladas
 
-`storage.local` verifica directorio de datos accesible, lectura, create/read/delete de un archivo temporal generado por el probe, cleanup y espacio libre mínimo. Sólo opera dentro del directorio propio de Orchestrator y nunca acepta un path arbitrario o documentos del usuario. El cleanup se intenta incluso tras fallo y su resultado queda en evidence.
+`storage.local` verifica el application data directory, accesibilidad, espacio libre mínimo de 104857600 bytes, create/read-back/delete de un archivo temporal generado por el probe y confirmación del cleanup. Sólo opera dentro del directorio propio de Orchestrator y nunca acepta un path arbitrario o documentos del usuario. El cleanup se intenta incluso tras fallo y su resultado queda en evidence.
 
 El probe de integridad PostgreSQL inicia una transacción, usa un sentinel controlado en un namespace dedicado y siempre hace rollback. Nunca modifica business data permanente. Un rollback no confirmado es `ERROR` y bloquea readiness.
 
@@ -510,7 +542,7 @@ Decisiones nunca dependen del texto de una excepción. Discovery failure, probe 
 El engine no mantiene una transacción PostgreSQL abierta durante la ejecución de procesos externos. El flujo exacto es:
 
 1. en una primera UoW, adquirir el claim, crear `QualificationRun(CLAIMED)`, actualizar el record a `QUALIFICATION_PENDING` y hacer commit;
-2. ejecutar los probes fuera de esa transacción, una invocación a la vez, renovando el lease mediante transacciones cortas cuando sea necesario;
+2. ejecutar los probes fuera de esa transacción, una invocación a la vez, dentro del lease fijo de 120 seconds;
 3. en una segunda UoW, bloquear y verificar que `qualification_run_id` conserva el claim y que el lease sigue vigente;
 4. en esa UoW, persistir los `ProbeResult`, el assessment append-only, el record resultante y `QualificationRun(COMPLETED)`, y hacer commit;
 5. un conjunto válido de probe results cierra el run como `COMPLETED`, incluso si el assessment resulta `DEGRADED` o `UNAVAILABLE`;
@@ -529,7 +561,7 @@ Triggers válidos:
 - solicitud explícita;
 - estado previo `DEGRADED`.
 
-No se requalifica por cada request. El repositorio adquiere un claim por `(worker_id, capability_id, provider_reference)` usando row locking, `qualification_run_id` y `lease_expires_at`. Un claim vigente impide un segundo run. Un claim vencido puede reemplazarse atómicamente; el run anterior queda registrado como `ABANDONED` y no puede publicar results ni assessments posteriores. Cada finalización vuelve a comprobar la propiedad y vigencia del claim dentro de la misma transacción que persiste el resultado.
+No se requalifica por cada request. El repositorio adquiere un claim por `(worker_id, capability_id, provider_reference)` usando row locking, `qualification_run_id` y `lease_expires_at=started_at+120 seconds`. Un claim vigente impide un segundo run. Un claim vencido puede reemplazarse atómicamente; el run anterior queda registrado como `ABANDONED` y no puede publicar results ni assessments posteriores. Cada finalización vuelve a comprobar, dentro de la misma transacción que persiste el resultado, que el proceso conserva el mismo `qualification_run_id` y que el lease no expiró. V0.1-C no incorpora un subsistema de lease renewal.
 
 ## C4 — Integrated Operational Verification
 
@@ -560,6 +592,8 @@ ReadinessEvaluationRecord
 ```
 
 `ReadinessEvaluationStatus` contiene `CLAIMED`, `RUNNING`, `COMPLETED`, `FAILED` y `ABANDONED`. `ReadinessEvaluationFailureCode` contiene `LEASE_EXPIRED`, `PERSISTENCE_FAILED` y `EVALUATION_FAILED`. Los estados activos no tienen `completed_at`, `report_id` ni failure code; `COMPLETED` exige los dos primeros y mantiene failure code en `None`; `FAILED` y `ABANDONED` exigen `completed_at` y failure code, y no publican un report. `revision >= 1`, cada cambio exige expected revision y un estado terminal no vuelve a estado activo.
+
+El claim de readiness usa un lease fijo de 120 seconds. Antes de persistir un report, el proceso comprueba bajo lock que conserva el mismo `readiness_run_id` y que el lease sigue vigente. Un proceso reemplazado o expirado no publica resultados tardíos. V0.1-C no incorpora distributed locks ni un subsistema de lease renewal.
 
 La conectividad PostgreSQL se comprueba antes de intentar adquirir el claim operacional. Si la base no está disponible, el verifier construye un `OperationalReadinessReport(NOT_READY)` transitorio. Evalúa los checks locales que no dependen de PostgreSQL; `database_connectivity`, `database_schema`, `persistence_integrity`, `required_capabilities` y `qualification_freshness` quedan `FAIL/DATABASE_UNREACHABLE`. Los checks optional dependientes de PostgreSQL quedan `WARNING/DATABASE_UNREACHABLE`.
 
@@ -644,7 +678,7 @@ OperationalReadinessPolicy
   require_audit_subscriber: bool
 ```
 
-`report_ttl_seconds > 0`. `ProfileReference` contiene `profile_id` y `profile_version`. El policy inicial exige los once check IDs fijados, usa el prefijo `optional_capability.`, acepta `HEALTHY` y `WARNING`, usa `EXACT_REVISION`, exige qualification fresh y no requiere subscriber de auditoría; por eso cero subscribers no bloquea por sí mismo. IDs, thresholds o profiles desconocidos fallan configuración sin defaults silenciosos.
+`report_ttl_seconds > 0`. `ProfileReference` contiene `profile_id` y `profile_version`. El policy inicial fija `report_ttl_seconds=120`, exige los once check IDs fijados, usa el prefijo `optional_capability.`, acepta `HEALTHY` y `WARNING`, usa `EXACT_REVISION`, exige qualification fresh y no requiere subscriber de auditoría; por eso cero subscribers no bloquea por sí mismo. IDs, thresholds o profiles desconocidos fallan configuración sin defaults silenciosos.
 
 ### OperationalReadinessReport
 
