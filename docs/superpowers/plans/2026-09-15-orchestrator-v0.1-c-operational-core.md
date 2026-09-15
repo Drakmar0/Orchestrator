@@ -1,0 +1,2348 @@
+# Orchestrator V0.1-C Operational Core Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** Persist and qualify local capabilities, verify current operational readiness, and allow the existing foundation runtime to reach `READY` through one auditable gate without granting authorization or execution rights.
+
+**Architecture:** V0.1-B local JSON persistence remains authoritative for System Identity and Worker continuity. V0.1-C adds a separate PostgreSQL operational authority behind repository and unit-of-work ports, then layers deterministic capability ingestion, qualification, readiness verification, and a single READY gate over immutable domain contracts. External probes and readiness checks run outside long-lived database transactions; claims, leases, revisions, decisions, and histories make every state change recoverable and auditable.
+
+**Tech Stack:** Python 3.14.x, Pydantic 2.13.5, pytest 9.1.1, PostgreSQL, SQLAlchemy 2.x, Psycopg 3, Alembic, PowerShell-safe subprocess execution, Git on Windows.
+
+**Spec:** `docs/superpowers/specs/2026-09-14-orchestrator-v0.1-c-operational-core-design.md`
+
+## Global Constraints
+
+- Start from `af2f2d5` on `feature/v0.1-c-operational-core`; never implement on `main` or V0.1-B.
+- Preserve `main` at `031f93b` and `feature/v0.1-b-local-runtime` at `70ab5e4`.
+- Bootstrap JSON persistence remains authoritative for System Identity, Worker Identity, and bootstrap-critical continuity.
+- PostgreSQL is authoritative only for V0.1-C operational state and is required for productive `READY`.
+- PostgreSQL must be configurable without Docker; SQLite is never a production fallback or a persistence-contract substitute.
+- Use SQLAlchemy 2.x, Psycopg 3, Alembic, and explicit mappers; domain modules never import ORM or driver types.
+- Startup and readiness never run migrations. Initial schema compatibility is `EXACT_REVISION`.
+- All new domain contracts inherit `ContractModel`, reject extra fields, are deeply immutable, and contain no `dict`, `list`, `set`, `object`, `Any`, executable function, adapter, session, or ORM fields.
+- All contractual and persisted datetimes are timezone-aware UTC; PostgreSQL columns use `TIMESTAMPTZ`.
+- Generate new IDs and times through injected factories. Do not scatter `uuid4()` or direct wall-clock reads through domain services.
+- `OBSERVED != QUALIFIED != READY != AUTHORIZED != EXECUTED` is invariant.
+- `READY` indicates current operational readiness only. It grants no authorization, tool access, external access, autonomous action, or execution.
+- Qualification uses deterministic policy and approved non-destructive probes. No LLM decision, arbitrary command, `shell=True`, elevation, or automatic `cmd.exe /c`.
+- Never hold a PostgreSQL transaction open while an external probe or multi-check readiness evaluation runs.
+- A run whose claim is lost or expired cannot persist results.
+- Qualification and readiness claims use fixed 120-second leases; V0.1-C has no lease-renewal subsystem or distributed lock.
+- Qualification TTL is profile-specific: 86400 seconds for Python, Git, PowerShell, and Windows; 300 for local storage; 3600 for Node, npm, VS Code, and Docker.
+- The readiness report TTL is 120 seconds. Standard command probes use 5-second timeouts; the PostgreSQL integrity probe uses 10 seconds.
+- Safe probe capture is capped at 4096 raw bytes before decoding, and sanitized diagnostic excerpts are capped at 512 characters.
+- The local-storage minimum is exactly 104857600 bytes (100 MiB).
+- Every current-state update uses optimistic concurrency. Histories, results, reports, checks, decisions, and audit records are append-only.
+- Events, evidence, logs, and committed configuration never contain passwords, credential-bearing DSNs, raw environment dumps, unbounded stdout/stderr, personal paths, or exception text.
+- `ReadyGate` is the only V0.1-C component allowed to request `INITIALIZING -> READY` through `FoundationRuntime.transition_to()`.
+- Use TDD for every executable task: observe RED, implement minimum GREEN, refactor, run focused and regression tests, run `git diff --check`, and commit only fresh verified work.
+- If implementation reveals a new architectural decision, contractual contradiction, or important tradeoff, stop before choosing and return to architectural Chat.
+
+## Test Conventions
+
+- Unit and fake-repository tests run with `pytest -q -m "not postgres_integration"`.
+- Tests marked `postgres_integration` require a real PostgreSQL DSN in `ORCHESTRATOR_TEST_POSTGRES_DSN` and must never substitute SQLite.
+- The final V0.1-C gate fails when `ORCHESTRATOR_TEST_POSTGRES_DSN` is absent.
+- Docker may supply the test database for a developer, but no test or runtime code assumes Docker.
+- Each commit stages only the files named by its task.
+
+---
+
+### Task 1: Common Operational Contracts and Deep-Immutability Guard
+
+**Files:**
+- Create: `src/orchestrator/operational/__init__.py`
+- Create: `src/orchestrator/operational/contracts/__init__.py`
+- Create: `src/orchestrator/operational/contracts/common.py`
+- Create: `tests/operational/contracts/test_common.py`
+
+**Interfaces:**
+- Consumes: `ContractModel`, `ProvenanceEntry`, and the V0.1-B scalar-value pattern.
+- Produces: `EvidenceEntry`, `SecretReference`, `RequirementLevel`, `SchemaCompatibilityPolicy`, `ThresholdEntry`, `ProviderConstraint`, `ProfileReference`, `require_utc_datetime()`, and canonical evidence ordering.
+
+- [ ] **Step 1: Write the failing common-contract tests**
+
+```python
+def test_evidence_is_deeply_immutable_and_canonical() -> None:
+    evidence = EvidenceEntry(
+        source="qualification",
+        key="runtime.version",
+        normalized_value="3.14.6",
+        output_digest=None,
+        diagnostic_excerpt=None,
+        observed_at=UTC_NOW,
+        provenance=(ProvenanceEntry(key="method", value="probe"),),
+    )
+    assert canonical_evidence((evidence, evidence)) == (evidence,)
+    with pytest.raises(ValidationError):
+        evidence.key = "changed"
+
+
+def test_common_contracts_require_utc_and_forbid_open_mutable_fields() -> None:
+    with pytest.raises(ValidationError):
+        EvidenceEntry(
+            source="x", key="x", normalized_value=None,
+            output_digest=None, diagnostic_excerpt=None,
+            observed_at=datetime.now(), provenance=(),
+        )
+    assert_operational_models_are_deeply_immutable((EvidenceEntry, SecretReference))
+```
+
+- [ ] **Step 2: Run RED**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\operational\contracts\test_common.py -v -p no:cacheprovider
+```
+
+Expected: collection fails with `ModuleNotFoundError: No module named 'orchestrator.operational'`.
+
+- [ ] **Step 3: Implement the minimal common contracts**
+
+```python
+ScalarValue: TypeAlias = str | int | float | bool | None
+
+class EvidenceEntry(ContractModel):
+    source: str
+    key: str
+    normalized_value: ScalarValue
+    output_digest: str | None
+    diagnostic_excerpt: str | None
+    observed_at: datetime
+    provenance: tuple[ProvenanceEntry, ...]
+
+class SecretReference(ContractModel):
+    provider: str
+    key: str
+
+class RequirementLevel(StrEnum):
+    REQUIRED = "REQUIRED"
+    OPTIONAL = "OPTIONAL"
+
+class SchemaCompatibilityPolicy(StrEnum):
+    EXACT_REVISION = "EXACT_REVISION"
+```
+
+Validate UTC, `sha256:<64 lowercase hex>`, bounded diagnostic excerpts, sorted provenance, exact evidence deduplication, and canonical JSON ordering. Define `ThresholdEntry`, `ProviderConstraint`, and `ProfileReference` with only scalar/tuple fields described by the spec.
+
+- [ ] **Step 4: Run GREEN and the architecture guard**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\operational\contracts\test_common.py -v -p no:cacheprovider
+.\.venv\Scripts\python.exe -m pytest tests\contracts -q -p no:cacheprovider
+git diff --check
+```
+
+Expected: focused tests and existing contract tests pass; diff check is silent.
+
+- [ ] **Step 5: Commit**
+
+```powershell
+git add src/orchestrator/operational/__init__.py src/orchestrator/operational/contracts/__init__.py src/orchestrator/operational/contracts/common.py tests/operational/contracts/test_common.py
+git diff --cached --check
+.\.venv\Scripts\python.exe -m pytest tests\operational\contracts\test_common.py tests\contracts -q -p no:cacheprovider
+git commit -m "feat: define common operational contracts"
+```
+
+### Task 2: Capability Registry Contracts
+
+**Files:**
+- Create: `src/orchestrator/operational/contracts/capabilities.py`
+- Create: `tests/operational/contracts/test_capabilities.py`
+- Modify: `tests/operational/contracts/test_common.py`
+
+**Interfaces:**
+- Consumes: `EvidenceEntry`, `RequirementLevel`, `ProvenanceEntry`, and UTC validation from Task 1.
+- Produces: `CapabilityRecordStatus`, `CapabilityFailureCode`, `CapabilityRecord`, `CapabilityAssessment`, `OperationalCapabilityRequirement`, and `OperationalProfile`.
+
+- [ ] **Step 1: Write all capability invariant tests**
+
+```python
+def test_qualified_record_requires_complete_freshness_metadata() -> None:
+    with pytest.raises(ValidationError):
+        capability_record(
+            status=CapabilityRecordStatus.QUALIFIED,
+            provider_fingerprint=None,
+            qualified_at=UTC_NOW,
+            valid_until=UTC_NOW + timedelta(minutes=5),
+            qualification_profile_version="1",
+        )
+
+
+def test_operational_profile_rejects_duplicate_capabilities() -> None:
+    requirement = OperationalCapabilityRequirement(
+        capability_id="runtime.python",
+        requirement=RequirementLevel.REQUIRED,
+        qualification_profile_version="1",
+    )
+    with pytest.raises(ValidationError):
+        OperationalProfile(
+            profile_id="x13-windows-local-v0.1-c",
+            profile_version="1",
+            requirements=(requirement, requirement),
+        )
+```
+
+Cover every status, failure-code requirement, timestamp relationship, positive revision, canonical tuples, and assessment history invariant.
+
+- [ ] **Step 2: Run RED**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\operational\contracts\test_capabilities.py -v -p no:cacheprovider
+```
+
+Expected: import fails because `operational.contracts.capabilities` does not exist.
+
+- [ ] **Step 3: Implement capability contracts exactly as the spec**
+
+```python
+class CapabilityRecordStatus(StrEnum):
+    OBSERVED = "OBSERVED"
+    QUALIFICATION_PENDING = "QUALIFICATION_PENDING"
+    QUALIFIED = "QUALIFIED"
+    DEGRADED = "DEGRADED"
+    UNAVAILABLE = "UNAVAILABLE"
+    REVOKED = "REVOKED"
+
+class CapabilityFailureCode(StrEnum):
+    OBSERVATION_INCOMPLETE = "OBSERVATION_INCOMPLETE"
+    OBSERVATION_UNAVAILABLE = "OBSERVATION_UNAVAILABLE"
+    QUALIFICATION_FAILED = "QUALIFICATION_FAILED"
+    QUALIFICATION_DEGRADED = "QUALIFICATION_DEGRADED"
+    ELIGIBILITY_REVOKED = "ELIGIBILITY_REVOKED"
+```
+
+Implement the exact record, assessment, requirement, and profile fields from the spec. Reject `AUTHORIZED`, invalid qualification metadata, duplicate requirement IDs, mutable values, and non-UTC timestamps.
+
+- [ ] **Step 4: Run GREEN and regression tests**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\operational\contracts\test_capabilities.py tests\operational\contracts\test_common.py -v -p no:cacheprovider
+.\.venv\Scripts\python.exe -m pytest tests\contracts -q -p no:cacheprovider
+git diff --check
+```
+
+- [ ] **Step 5: Commit**
+
+```powershell
+git add src/orchestrator/operational/contracts/capabilities.py tests/operational/contracts/test_capabilities.py tests/operational/contracts/test_common.py
+git diff --cached --check
+.\.venv\Scripts\python.exe -m pytest tests\operational\contracts tests\contracts -q -p no:cacheprovider
+git commit -m "feat: define capability registry contracts"
+```
+
+### Task 3: Qualification Contracts
+
+**Files:**
+- Create: `src/orchestrator/operational/contracts/qualification.py`
+- Create: `tests/operational/contracts/test_qualification.py`
+- Modify: `tests/operational/contracts/test_common.py`
+
+**Interfaces:**
+- Consumes: common and capability contracts from Tasks 1–2.
+- Produces: `QualificationRun`, `QualificationRunStatus`, `QualificationProfile`, `ProbeDefinition`, `ProbeType`, `ProbeSafetyClass`, `OptionalFailureEffect`, `ProbeResult`, `ProbeOutcome`, and `ProbeFailureCode`.
+
+- [ ] **Step 1: Write qualification lifecycle and safety tests**
+
+```python
+def test_required_and_optional_probe_ids_cannot_overlap() -> None:
+    with pytest.raises(ValidationError):
+        qualification_profile(required_probe_ids=("presence",), optional_probe_ids=("presence",))
+
+
+def test_probe_result_outcome_controls_failure_code() -> None:
+    assert probe_result(outcome=ProbeOutcome.PASS, failure_code=None).outcome is ProbeOutcome.PASS
+    with pytest.raises(ValidationError):
+        probe_result(outcome=ProbeOutcome.TIMEOUT, failure_code=None)
+
+
+def test_terminal_run_requires_completion_and_cannot_have_active_shape() -> None:
+    with pytest.raises(ValidationError):
+        qualification_run(status=QualificationRunStatus.COMPLETED, completed_at=None)
+```
+
+Test every enum value, controlled mutation pairing, positive TTL/timeout/`max_output_bytes`/revision, UTC interval, and terminal/active run shape. Assert that the raw-output limit is expressed in bytes and that diagnostic excerpts are separate sanitized strings.
+
+- [ ] **Step 2: Run RED**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\operational\contracts\test_qualification.py -v -p no:cacheprovider
+```
+
+Expected: import fails because the qualification contract module is absent.
+
+- [ ] **Step 3: Implement exact immutable contracts**
+
+```python
+class ProbeOutcome(StrEnum):
+    PASS = "PASS"
+    FAIL = "FAIL"
+    UNSUPPORTED = "UNSUPPORTED"
+    TIMEOUT = "TIMEOUT"
+    ERROR = "ERROR"
+
+class OptionalFailureEffect(StrEnum):
+    IGNORE = "IGNORE"
+    DEGRADE = "DEGRADE"
+```
+
+Define the complete fields and validators from the spec. Required probe IDs must all pass for qualification; no contract contains callables or arbitrary command text.
+
+- [ ] **Step 4: Run GREEN and deep-immutability regression**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\operational\contracts\test_qualification.py tests\operational\contracts\test_common.py -v -p no:cacheprovider
+.\.venv\Scripts\python.exe -m pytest tests\operational\contracts tests\contracts -q -p no:cacheprovider
+git diff --check
+```
+
+- [ ] **Step 5: Commit**
+
+```powershell
+git add src/orchestrator/operational/contracts/qualification.py tests/operational/contracts/test_qualification.py tests/operational/contracts/test_common.py
+git diff --cached --check
+.\.venv\Scripts\python.exe -m pytest tests\operational\contracts tests\contracts -q -p no:cacheprovider
+git commit -m "feat: define qualification contracts"
+```
+
+### Task 4: Operational Readiness Contracts
+
+**Files:**
+- Create: `src/orchestrator/operational/contracts/readiness.py`
+- Create: `tests/operational/contracts/test_readiness.py`
+- Modify: `tests/operational/contracts/test_common.py`
+
+**Interfaces:**
+- Consumes: `EvidenceEntry`, `RequirementLevel`, `SchemaCompatibilityPolicy`, `ThresholdEntry`, `ProfileReference`, and `HealthState`.
+- Produces: readiness check, policy, evaluation-record, report, status, and failure-code contracts.
+
+- [ ] **Step 1: Write readiness invariant tests**
+
+```python
+def test_required_and_optional_checks_have_disjoint_status_shapes() -> None:
+    with pytest.raises(ValidationError):
+        readiness_check(requirement=RequirementLevel.REQUIRED, status=ReadinessCheckStatus.WARNING)
+    with pytest.raises(ValidationError):
+        readiness_check(requirement=RequirementLevel.OPTIONAL, status=ReadinessCheckStatus.FAIL)
+
+
+def test_report_blockers_and_warnings_equal_check_projection() -> None:
+    failed = readiness_check(check_id="database_schema", status=ReadinessCheckStatus.FAIL)
+    with pytest.raises(ValidationError):
+        readiness_report(checks=(failed,), blockers=(), overall_status=OperationalReadinessStatus.NOT_READY)
+```
+
+Cover all eleven fixed check IDs, optional prefix validation, UTC/TTL, sorted unique IDs, evaluation lifecycle, and report-status derivation.
+
+- [ ] **Step 2: Run RED**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\operational\contracts\test_readiness.py -v -p no:cacheprovider
+```
+
+Expected: import fails because the readiness contracts are absent.
+
+- [ ] **Step 3: Implement readiness contracts and validators**
+
+```python
+class OperationalReadinessStatus(StrEnum):
+    READY_ELIGIBLE = "READY_ELIGIBLE"
+    READY_WITH_WARNINGS = "READY_WITH_WARNINGS"
+    NOT_READY = "NOT_READY"
+
+class ReadinessCheckStatus(StrEnum):
+    PASS = "PASS"
+    FAIL = "FAIL"
+    WARNING = "WARNING"
+```
+
+Define the exact spec fields, the twelve readiness failure codes, the three evaluation failure codes, report projections, and valid lifecycle shapes.
+
+- [ ] **Step 4: Run GREEN and regression tests**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\operational\contracts\test_readiness.py tests\operational\contracts\test_common.py -v -p no:cacheprovider
+.\.venv\Scripts\python.exe -m pytest tests\operational\contracts tests\contracts -q -p no:cacheprovider
+git diff --check
+```
+
+- [ ] **Step 5: Commit**
+
+```powershell
+git add src/orchestrator/operational/contracts/readiness.py tests/operational/contracts/test_readiness.py tests/operational/contracts/test_common.py
+git diff --cached --check
+.\.venv\Scripts\python.exe -m pytest tests\operational\contracts tests\contracts -q -p no:cacheprovider
+git commit -m "feat: define operational readiness contracts"
+```
+
+### Task 5: READY Gate and Audit Contracts
+
+**Files:**
+- Create: `src/orchestrator/operational/contracts/ready_gate.py`
+- Create: `src/orchestrator/operational/contracts/audit.py`
+- Create: `tests/operational/contracts/test_ready_gate.py`
+- Modify: `tests/operational/contracts/test_common.py`
+
+**Interfaces:**
+- Consumes: `SystemState`, `ProvenanceEntry`, UTC and digest validators.
+- Produces: `ReadyGateDecision`, `ReadyTransitionRecord`, their enums, and a sanitized `OperationalAuditRecord`.
+
+- [ ] **Step 1: Write gate lifecycle and audit tests**
+
+```python
+def test_granted_decision_has_no_reasons_and_denied_has_canonical_reasons() -> None:
+    assert gate_decision(outcome=ReadyGateOutcome.GRANTED, reason_codes=()).reason_codes == ()
+    with pytest.raises(ValidationError):
+        gate_decision(outcome=ReadyGateOutcome.DENIED, reason_codes=())
+
+
+def test_transition_record_only_represents_initializing_to_ready() -> None:
+    with pytest.raises(ValidationError):
+        transition_record(from_state=SystemState.CREATED, to_state=SystemState.READY)
+```
+
+Test `PENDING -> APPLIED|FAILED|ABANDONED`, terminal immutability, revision, failure-code rules, evidence reference digest, and audit payload sanitization.
+
+- [ ] **Step 2: Run RED**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\operational\contracts\test_ready_gate.py -v -p no:cacheprovider
+```
+
+Expected: gate and audit contract imports fail.
+
+- [ ] **Step 3: Implement gate and audit contracts**
+
+```python
+class ReadyGateOutcome(StrEnum):
+    GRANTED = "GRANTED"
+    DENIED = "DENIED"
+
+class ReadyTransitionStatus(StrEnum):
+    PENDING = "PENDING"
+    APPLIED = "APPLIED"
+    FAILED = "FAILED"
+    ABANDONED = "ABANDONED"
+```
+
+Use the exact reason ordering and fields from the spec. `OperationalAuditRecord` stores IDs, typed code, timestamps, correlation/causation IDs, evidence reference, and immutable provenance; it stores no exception text or arbitrary mapping.
+
+- [ ] **Step 4: Run GREEN and all operational-contract tests**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\operational\contracts -q -p no:cacheprovider
+.\.venv\Scripts\python.exe -m pytest tests\contracts -q -p no:cacheprovider
+git diff --check
+```
+
+- [ ] **Step 5: Commit**
+
+```powershell
+git add src/orchestrator/operational/contracts/ready_gate.py src/orchestrator/operational/contracts/audit.py tests/operational/contracts/test_ready_gate.py tests/operational/contracts/test_common.py
+git diff --cached --check
+.\.venv\Scripts\python.exe -m pytest tests\operational\contracts tests\contracts -q -p no:cacheprovider
+git commit -m "feat: define ready gate contracts"
+```
+
+### Task 6: PostgreSQL Configuration and Secret Resolution
+
+**Files:**
+- Modify: `pyproject.toml`
+- Modify: `src/orchestrator/config/models.py`
+- Modify: `src/orchestrator/config/loader.py`
+- Create: `src/orchestrator/operational/ports/secrets.py`
+- Create: `src/orchestrator/infrastructure/operational/__init__.py`
+- Create: `src/orchestrator/infrastructure/operational/secrets.py`
+- Create: `tests/config/test_operational_config.py`
+- Create: `tests/infrastructure/operational/test_secrets.py`
+
+**Interfaces:**
+- Consumes: `SecretReference`, immutable config loading, and an injected environment mapping.
+- Produces: `PostgreSQLConfig`, `OperationalConfig`, `SecretResolver`, and `EnvironmentSecretResolver.resolve(reference) -> str`.
+
+- [ ] **Step 1: Write RED tests for safe configuration and resolution**
+
+```python
+def test_postgres_config_separates_target_from_secret() -> None:
+    config = PostgreSQLConfig(
+        target="postgresql+psycopg://db.example/orchestrator",
+        secret=SecretReference(provider="environment", key="TEST_DB_PASSWORD"),
+        required_revision="0001_v01c_operational_core",
+    )
+    assert "password" not in config.model_dump_json().lower()
+
+
+def test_environment_secret_resolver_reads_only_named_key() -> None:
+    resolver = EnvironmentSecretResolver({"TEST_DB_PASSWORD": "secret", "OTHER": "ignore"})
+    assert resolver.resolve(SecretReference(provider="environment", key="TEST_DB_PASSWORD")) == "secret"
+```
+
+Test unknown providers, missing secret keys, credential-bearing targets, environment allowlists, and sanitized exception messages.
+
+- [ ] **Step 2: Run RED**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\config\test_operational_config.py tests\infrastructure\operational\test_secrets.py -v -p no:cacheprovider
+```
+
+Expected: config and secret-resolver symbols are missing.
+
+- [ ] **Step 3: Add dependencies and minimal implementation**
+
+```toml
+dependencies = [
+    "pydantic==2.13.5",
+    "SQLAlchemy>=2.0,<3.0",
+    "psycopg[binary]>=3.0,<4.0",
+    "alembic>=1.0,<2.0",
+]
+```
+
+Add the `postgres_integration` pytest marker. Reject targets containing a password or user-info secret. Resolve secrets only at adapter connection time and never retain the resolved value on a contract.
+
+- [ ] **Step 4: Install, run GREEN, and run configuration regressions**
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
+.\.venv\Scripts\python.exe -m pytest tests\config tests\infrastructure\operational\test_secrets.py -q -p no:cacheprovider
+.\.venv\Scripts\python.exe -m pytest -q -m "not postgres_integration" -p no:cacheprovider
+git diff --check
+```
+
+- [ ] **Step 5: Commit**
+
+```powershell
+git add pyproject.toml src/orchestrator/config/models.py src/orchestrator/config/loader.py src/orchestrator/operational/ports/secrets.py src/orchestrator/infrastructure/operational/__init__.py src/orchestrator/infrastructure/operational/secrets.py tests/config/test_operational_config.py tests/infrastructure/operational/test_secrets.py
+git diff --cached --check
+.\.venv\Scripts\python.exe -m pytest -q -m "not postgres_integration" -p no:cacheprovider
+git commit -m "feat: configure operational persistence securely"
+```
+
+### Task 7: Capability Observation Ingestor
+
+**Files:**
+- Create: `src/orchestrator/operational/capability_ingestion.py`
+- Create: `tests/operational/test_capability_ingestion.py`
+
+**Interfaces:**
+- Consumes: `LocalRuntimeSnapshot`, operational capability contracts, a canonical state-directory path, and injected digest logic.
+- Produces: `CapabilityObservationIngestor.ingest(snapshot, state_directory, existing) -> tuple[CapabilityRecord, ...]`.
+
+- [ ] **Step 1: Write mapping, privacy, and merge RED tests**
+
+```python
+def test_ingestion_keeps_node_and_npm_separate(runtime_snapshot) -> None:
+    records = ingestor.ingest(runtime_snapshot, STATE_DIR, ())
+    assert {record.capability_id for record in records} >= {"runtime.node", "runtime.npm"}
+
+
+def test_ingestion_preserves_fresh_qualification_and_revocation(runtime_snapshot) -> None:
+    records = ingestor.ingest(runtime_snapshot, STATE_DIR, (QUALIFIED_PYTHON, REVOKED_GIT))
+    assert find(records, "runtime.python").status is CapabilityRecordStatus.QUALIFIED
+    assert find(records, "vcs.git").status is CapabilityRecordStatus.REVOKED
+```
+
+Test the seven runtime mappings, `os.windows`, `storage.local`, version/path/fingerprint changes, disappeared providers, active pending claims, canonical ordering, and absence of personal paths in references/evidence.
+
+- [ ] **Step 2: Run RED**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\operational\test_capability_ingestion.py -v -p no:cacheprovider
+```
+
+Expected: `CapabilityObservationIngestor` is missing.
+
+- [ ] **Step 3: Implement deterministic ingestion**
+
+```python
+class CapabilityObservationIngestor:
+    def ingest(
+        self,
+        snapshot: LocalRuntimeSnapshot,
+        state_directory: Path,
+        existing: tuple[CapabilityRecord, ...],
+    ) -> tuple[CapabilityRecord, ...]:
+        observed = derive_observed_records(snapshot, state_directory)
+        return merge_existing_records(observed, existing)
+```
+
+Implement the exact mapping and merge table from the spec. Provider reference hashes name+normalized path; provider fingerprint additionally hashes version+architecture. Do not call V0.1-B `observe_capabilities()` to reconstruct Node/npm identity.
+
+- [ ] **Step 4: Run GREEN and V0.1-B regression tests**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\operational\test_capability_ingestion.py tests\capabilities\test_discovery.py tests\runtime\test_local_snapshot.py -q -p no:cacheprovider
+.\.venv\Scripts\python.exe -m pytest -q -m "not postgres_integration" -p no:cacheprovider
+git diff --check
+```
+
+- [ ] **Step 5: Commit**
+
+```powershell
+git add src/orchestrator/operational/capability_ingestion.py tests/operational/test_capability_ingestion.py
+git diff --cached --check
+.\.venv\Scripts\python.exe -m pytest tests\operational\test_capability_ingestion.py tests\capabilities\test_discovery.py tests\runtime\test_local_snapshot.py -q -p no:cacheprovider
+git commit -m "feat: ingest operational capability observations"
+```
+
+### Task 8: Operational Persistence Ports
+
+**Files:**
+- Create: `src/orchestrator/operational/ports/__init__.py`
+- Create: `src/orchestrator/operational/ports/persistence.py`
+- Create: `src/orchestrator/operational/ports/probes.py`
+- Create: `src/orchestrator/operational/ports/schema.py`
+- Create: `tests/operational/test_ports.py`
+
+**Interfaces:**
+- Consumes: every operational contract from Tasks 1–5.
+- Produces: repository protocols, `OperationalUnitOfWork`, `OperationalUnitOfWorkFactory`, `ProbeRunner`, `SchemaRevisionReader`, and typed persistence errors.
+
+- [ ] **Step 1: Write fake implementations that prove the ports are usable**
+
+```python
+def test_uow_rolls_back_without_commit() -> None:
+    uow = FakeOperationalUnitOfWork()
+    with uow:
+        uow.capabilities.add(OBSERVED_PYTHON)
+    assert uow.rolled_back is True
+
+
+def test_repository_update_requires_expected_revision() -> None:
+    repository = FakeCapabilityRepository((OBSERVED_PYTHON,))
+    with pytest.raises(OptimisticConcurrencyError):
+        repository.put(UPDATED_PYTHON, expected_revision=99)
+```
+
+Exercise every method signature with concrete immutable contracts. Include get/list/add/put, fixed 120-second claims, terminal run updates, report existence, append-only histories, transition updates, and audit append. No lease-renewal port belongs to V0.1-C.
+
+- [ ] **Step 2: Run RED**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\operational\test_ports.py -v -p no:cacheprovider
+```
+
+Expected: port modules and typed errors are missing.
+
+- [ ] **Step 3: Define narrow protocols and errors**
+
+```python
+class OperationalUnitOfWork(Protocol):
+    capabilities: CapabilityRepository
+    qualifications: QualificationRepository
+    readiness: ReadinessRepository
+    ready_gate: ReadyGateRepository
+    audit: OperationalAuditRepository
+    def commit(self) -> None: ...
+    def rollback(self) -> None: ...
+
+class OperationalPersistenceError(RuntimeError): ...
+class OptimisticConcurrencyError(OperationalPersistenceError): ...
+class ClaimUnavailableError(OperationalPersistenceError): ...
+class AppendOnlyConflictError(OperationalPersistenceError): ...
+```
+
+Keep bootstrap identity and Worker repositories out of this UoW.
+
+- [ ] **Step 4: Run GREEN and type-shape regressions**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\operational\test_ports.py tests\operational\contracts -q -p no:cacheprovider
+.\.venv\Scripts\python.exe -m pytest -q -m "not postgres_integration" -p no:cacheprovider
+git diff --check
+```
+
+- [ ] **Step 5: Commit**
+
+```powershell
+git add src/orchestrator/operational/ports/__init__.py src/orchestrator/operational/ports/persistence.py src/orchestrator/operational/ports/probes.py src/orchestrator/operational/ports/schema.py tests/operational/test_ports.py
+git diff --cached --check
+.\.venv\Scripts\python.exe -m pytest tests\operational\test_ports.py tests\operational\contracts -q -p no:cacheprovider
+git commit -m "feat: define operational persistence ports"
+```
+
+### Task 9: SQLAlchemy Models and Explicit Mappers
+
+**Files:**
+- Create: `src/orchestrator/infrastructure/operational/postgresql/__init__.py`
+- Create: `src/orchestrator/infrastructure/operational/postgresql/models.py`
+- Create: `src/orchestrator/infrastructure/operational/postgresql/mappers.py`
+- Create: `tests/infrastructure/operational/postgresql/test_mappers.py`
+
+**Interfaces:**
+- Consumes: immutable operational contracts and SQLAlchemy 2 declarative mapping.
+- Produces: ORM models for capability records/assessments, qualification runs/results, readiness evaluations/reports/checks/evidence, gate decisions/transitions, and audit records; explicit `to_row()`/`from_row()` mappers.
+
+- [ ] **Step 1: Write round-trip and dependency-boundary tests**
+
+```python
+@pytest.mark.parametrize("contract, mapper", ALL_OPERATIONAL_MAPPER_CASES)
+def test_mapper_round_trip_preserves_contract(contract, mapper) -> None:
+    assert mapper.from_row(mapper.to_row(contract)) == contract
+
+
+def test_domain_does_not_import_sqlalchemy_or_psycopg() -> None:
+    for path in Path("src/orchestrator/operational").rglob("*.py"):
+        source = path.read_text(encoding="utf-8")
+        assert "sqlalchemy" not in source.lower()
+        assert "psycopg" not in source.lower()
+```
+
+Test enum, UUID, UTC, tuples, JSON scalar evidence, revisions, nullability, and canonical ordering across every model.
+
+- [ ] **Step 2: Run RED**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\infrastructure\operational\postgresql\test_mappers.py -v -p no:cacheprovider
+```
+
+Expected: PostgreSQL model and mapper modules are absent.
+
+- [ ] **Step 3: Implement SQLAlchemy models and explicit mappers**
+
+```python
+class Base(DeclarativeBase):
+    pass
+
+class CapabilityRecordRow(Base):
+    __tablename__ = "capability_records"
+    worker_id: Mapped[UUID]
+    capability_id: Mapped[str]
+    provider_reference: Mapped[str]
+    revision: Mapped[int]
+```
+
+Use composite uniqueness for current capability identity, UUID-native columns, `TIMESTAMPTZ`, non-negative checks, explicit enum strings, and JSON only for canonical arrays of scalar evidence/provenance. ORM types never appear in mapper return contracts.
+
+- [ ] **Step 4: Run GREEN and import-boundary tests**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\infrastructure\operational\postgresql\test_mappers.py tests\operational\contracts -q -p no:cacheprovider
+.\.venv\Scripts\python.exe -m pytest -q -m "not postgres_integration" -p no:cacheprovider
+git diff --check
+```
+
+- [ ] **Step 5: Commit**
+
+```powershell
+git add src/orchestrator/infrastructure/operational/postgresql/__init__.py src/orchestrator/infrastructure/operational/postgresql/models.py src/orchestrator/infrastructure/operational/postgresql/mappers.py tests/infrastructure/operational/postgresql/test_mappers.py
+git diff --cached --check
+.\.venv\Scripts\python.exe -m pytest tests\infrastructure\operational\postgresql\test_mappers.py tests\operational\contracts -q -p no:cacheprovider
+git commit -m "feat: map operational contracts to PostgreSQL"
+```
+
+### Task 10: Alembic Operational Schema
+
+**Files:**
+- Create: `alembic.ini`
+- Create: `migrations/env.py`
+- Create: `migrations/script.py.mako`
+- Create: `migrations/versions/0001_v01c_operational_core.py`
+- Create: `tests/infrastructure/operational/postgresql/test_migration_metadata.py`
+
+**Interfaces:**
+- Consumes: Task 9 SQLAlchemy metadata and sanitized PostgreSQL configuration.
+- Produces: exact Alembic head `0001_v01c_operational_core` and all operational tables/indexes/constraints.
+
+- [ ] **Step 1: Write migration metadata RED tests**
+
+```python
+def test_initial_revision_and_model_metadata_cover_same_tables() -> None:
+    assert ALEMBIC_HEAD == "0001_v01c_operational_core"
+    assert set(Base.metadata.tables) == EXPECTED_OPERATIONAL_TABLES
+
+
+def test_startup_code_contains_no_alembic_upgrade_call() -> None:
+    for path in Path("src/orchestrator").rglob("*.py"):
+        assert "command.upgrade" not in path.read_text(encoding="utf-8")
+```
+
+Define `EXPECTED_OPERATIONAL_TABLES` explicitly from the spec authority list and assert revision, PKs, FKs, unique keys, revision checks, lease indexes, and timestamp column timezone settings.
+
+- [ ] **Step 2: Run RED**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\infrastructure\operational\postgresql\test_migration_metadata.py -v -p no:cacheprovider
+```
+
+Expected: Alembic files and revision metadata are absent.
+
+- [ ] **Step 3: Create the exact initial migration**
+
+```python
+revision = "0001_v01c_operational_core"
+down_revision = None
+
+def upgrade() -> None:
+    create_capability_tables()
+    create_qualification_tables()
+    create_readiness_tables()
+    create_ready_gate_tables()
+    create_audit_tables()
+```
+
+Define those five private migration helpers in the same revision. Each helper uses explicit `op.create_table()`, `op.create_index()`, foreign keys, unique keys, revision checks, lease indexes, and UTC timestamp columns for its authority group. The matching `downgrade()` drops objects in reverse dependency order. Do not use runtime auto-create in productive startup. The test must inspect Alembic operations or migration source without requiring a database yet.
+
+- [ ] **Step 4: Run GREEN and metadata regressions**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\infrastructure\operational\postgresql\test_migration_metadata.py tests\infrastructure\operational\postgresql\test_mappers.py -q -p no:cacheprovider
+git diff --check
+```
+
+- [ ] **Step 5: Commit**
+
+```powershell
+git add alembic.ini migrations/env.py migrations/script.py.mako migrations/versions/0001_v01c_operational_core.py tests/infrastructure/operational/postgresql/test_migration_metadata.py
+git diff --cached --check
+.\.venv\Scripts\python.exe -m pytest tests\infrastructure\operational\postgresql -q -m "not postgres_integration" -p no:cacheprovider
+git commit -m "feat: define operational PostgreSQL schema"
+```
+
+### Task 11: PostgreSQL Connection and Exact Schema Policy
+
+**Files:**
+- Create: `src/orchestrator/infrastructure/operational/postgresql/database.py`
+- Create: `src/orchestrator/infrastructure/operational/postgresql/schema.py`
+- Create: `tests/infrastructure/operational/postgresql/test_database.py`
+- Create: `tests/infrastructure/operational/postgresql/test_schema.py`
+
+**Interfaces:**
+- Consumes: `PostgreSQLConfig`, `SecretResolver`, `SchemaCompatibilityPolicy`, and `SchemaRevisionReader`.
+- Produces: sanitized engine factory, `PostgreSQLSchemaRevisionReader.current_revision()`, and `schema_is_compatible(required, current, policy) -> bool`.
+
+- [ ] **Step 1: Write fake-engine RED tests**
+
+```python
+def test_exact_revision_accepts_only_one_exact_head() -> None:
+    assert schema_is_compatible("0001", ("0001",), SchemaCompatibilityPolicy.EXACT_REVISION)
+    assert not schema_is_compatible("0001", ("0002",), SchemaCompatibilityPolicy.EXACT_REVISION)
+    assert not schema_is_compatible("0001", ("0001", "0002"), SchemaCompatibilityPolicy.EXACT_REVISION)
+
+
+def test_connection_errors_do_not_expose_secret() -> None:
+    with pytest.raises(OperationalPersistenceError) as captured:
+        connect_with_secret("very-secret")
+    assert "very-secret" not in str(captured.value)
+```
+
+Cover missing Alembic table, no head, multiple heads, driver failure, read transaction, close behavior, and no migration call.
+
+- [ ] **Step 2: Run RED**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\infrastructure\operational\postgresql\test_database.py tests\infrastructure\operational\postgresql\test_schema.py -v -p no:cacheprovider
+```
+
+Expected: database and schema adapters are missing.
+
+- [ ] **Step 3: Implement connection and schema readers**
+
+```python
+def build_operational_engine(config: PostgreSQLConfig, resolver: SecretResolver) -> Engine:
+    secret = resolver.resolve(config.secret)
+    url = inject_password_without_logging(config.target, secret)
+    return create_engine(url, pool_pre_ping=True)
+
+def schema_is_compatible(required: str, current: tuple[str, ...], policy: SchemaCompatibilityPolicy) -> bool:
+    return policy is SchemaCompatibilityPolicy.EXACT_REVISION and current == (required,)
+```
+
+Dispose secret-bearing URL objects after engine creation and sanitize all adapter errors.
+
+- [ ] **Step 4: Run GREEN and security regressions**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\infrastructure\operational\postgresql\test_database.py tests\infrastructure\operational\postgresql\test_schema.py tests\infrastructure\operational\test_secrets.py -q -p no:cacheprovider
+.\.venv\Scripts\python.exe -m pytest -q -m "not postgres_integration" -p no:cacheprovider
+git diff --check
+```
+
+- [ ] **Step 5: Commit**
+
+```powershell
+git add src/orchestrator/infrastructure/operational/postgresql/database.py src/orchestrator/infrastructure/operational/postgresql/schema.py tests/infrastructure/operational/postgresql/test_database.py tests/infrastructure/operational/postgresql/test_schema.py
+git diff --cached --check
+.\.venv\Scripts\python.exe -m pytest tests\infrastructure\operational -q -m "not postgres_integration" -p no:cacheprovider
+git commit -m "feat: verify operational database schema"
+```
+
+### Task 12: PostgreSQL Repositories and Unit of Work
+
+**Files:**
+- Create: `src/orchestrator/infrastructure/operational/postgresql/repositories.py`
+- Create: `src/orchestrator/infrastructure/operational/postgresql/uow.py`
+- Create: `tests/infrastructure/operational/postgresql/test_repositories_unit.py`
+- Create: `tests/infrastructure/operational/postgresql/test_uow_unit.py`
+
+**Interfaces:**
+- Consumes: Task 8 ports, Task 9 mappers, and an injected SQLAlchemy session factory.
+- Produces: PostgreSQL repository implementations and `SqlAlchemyOperationalUnitOfWork`.
+
+- [ ] **Step 1: Write session-double RED tests**
+
+```python
+def test_uow_commit_and_rollback_are_mutually_explicit(session_factory) -> None:
+    with SqlAlchemyOperationalUnitOfWork(session_factory) as uow:
+        uow.commit()
+    assert session_factory.session.commits == 1
+    assert session_factory.session.closed
+
+
+def test_exit_without_commit_rolls_back(session_factory) -> None:
+    with SqlAlchemyOperationalUnitOfWork(session_factory):
+        pass
+    assert session_factory.session.rollbacks == 1
+```
+
+Test all repository methods with fake SQLAlchemy result objects, mapper calls, typed errors, session ownership, and bootstrap repository exclusion.
+
+- [ ] **Step 2: Run RED**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\infrastructure\operational\postgresql\test_repositories_unit.py tests\infrastructure\operational\postgresql\test_uow_unit.py -v -p no:cacheprovider
+```
+
+Expected: repository and UoW adapters are missing.
+
+- [ ] **Step 3: Implement minimal repositories and UoW**
+
+```python
+class SqlAlchemyOperationalUnitOfWork:
+    def __enter__(self) -> Self:
+        self.session = self._session_factory()
+        self.capabilities = SqlCapabilityRepository(self.session)
+        self.qualifications = SqlQualificationRepository(self.session)
+        self.readiness = SqlReadinessRepository(self.session)
+        self.ready_gate = SqlReadyGateRepository(self.session)
+        self.audit = SqlOperationalAuditRepository(self.session)
+        return self
+```
+
+Translate SQLAlchemy/driver errors once at the adapter boundary. Do not catch typed domain errors and rewrite them as generic failures.
+
+- [ ] **Step 4: Run GREEN and regression tests**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\infrastructure\operational\postgresql\test_repositories_unit.py tests\infrastructure\operational\postgresql\test_uow_unit.py -q -p no:cacheprovider
+.\.venv\Scripts\python.exe -m pytest -q -m "not postgres_integration" -p no:cacheprovider
+git diff --check
+```
+
+- [ ] **Step 5: Commit**
+
+```powershell
+git add src/orchestrator/infrastructure/operational/postgresql/repositories.py src/orchestrator/infrastructure/operational/postgresql/uow.py tests/infrastructure/operational/postgresql/test_repositories_unit.py tests/infrastructure/operational/postgresql/test_uow_unit.py
+git diff --cached --check
+.\.venv\Scripts\python.exe -m pytest tests\infrastructure\operational\postgresql -q -m "not postgres_integration" -p no:cacheprovider
+git commit -m "feat: persist operational state transactionally"
+```
+
+### Task 13: Optimistic Concurrency and Append-Only Semantics
+
+**Files:**
+- Modify: `src/orchestrator/infrastructure/operational/postgresql/repositories.py`
+- Create: `tests/infrastructure/operational/postgresql/test_concurrency_unit.py`
+- Create: `tests/infrastructure/operational/postgresql/test_append_only_unit.py`
+
+**Interfaces:**
+- Consumes: current-state revisions and append-only IDs.
+- Produces: compare-and-swap updates, idempotent equal retries, and divergent-content rejection.
+
+- [ ] **Step 1: Write affected-row and canonical-content RED tests**
+
+```python
+def test_zero_updated_rows_raise_optimistic_concurrency() -> None:
+    repository = repository_with_rowcount(0)
+    with pytest.raises(OptimisticConcurrencyError):
+        repository.put(UPDATED_RECORD, expected_revision=3)
+
+
+def test_append_only_retry_requires_identical_canonical_content() -> None:
+    repository.add(ASSESSMENT)
+    repository.add(ASSESSMENT)
+    with pytest.raises(AppendOnlyConflictError):
+        repository.add(ASSESSMENT.model_copy(update={"resulting_status": CapabilityRecordStatus.DEGRADED}))
+```
+
+Cover capability records, qualification/readiness runs, transition rows, assessments, results, reports, checks, decisions, and audit records.
+
+- [ ] **Step 2: Run RED**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\infrastructure\operational\postgresql\test_concurrency_unit.py tests\infrastructure\operational\postgresql\test_append_only_unit.py -v -p no:cacheprovider
+```
+
+Expected: current repositories overwrite or accept divergent retries.
+
+- [ ] **Step 3: Implement compare-and-swap and canonical retry checks**
+
+```python
+result = session.execute(
+    update(CapabilityRecordRow)
+    .where(CapabilityRecordRow.revision == expected_revision)
+    .values(**values, revision=expected_revision + 1)
+)
+if result.rowcount != 1:
+    raise OptimisticConcurrencyError("capability revision changed")
+```
+
+Use canonical serialized contract content for append-only equality. Never silently last-write-wins.
+
+- [ ] **Step 4: Run GREEN and repository regressions**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\infrastructure\operational\postgresql -q -m "not postgres_integration" -p no:cacheprovider
+.\.venv\Scripts\python.exe -m pytest -q -m "not postgres_integration" -p no:cacheprovider
+git diff --check
+```
+
+- [ ] **Step 5: Commit**
+
+```powershell
+git add src/orchestrator/infrastructure/operational/postgresql/repositories.py tests/infrastructure/operational/postgresql/test_concurrency_unit.py tests/infrastructure/operational/postgresql/test_append_only_unit.py
+git diff --cached --check
+.\.venv\Scripts\python.exe -m pytest tests\infrastructure\operational\postgresql -q -m "not postgres_integration" -p no:cacheprovider
+git commit -m "feat: enforce operational persistence concurrency"
+```
+
+### Task 14: Capability Registry State Transitions and Revocation
+
+**Files:**
+- Create: `src/orchestrator/operational/capability_registry.py`
+- Create: `tests/operational/test_capability_registry.py`
+
+**Interfaces:**
+- Consumes: `CapabilityRepository`, `OperationalUnitOfWorkFactory`, ingested records, ID/clock factories.
+- Produces: `CapabilityRegistry.ingest()`, `get_current()`, `list_current()`, `revoke()`, and `clear_revocation()`.
+
+- [ ] **Step 1: Write transition RED tests**
+
+```python
+def test_clear_revocation_is_explicit_audited_and_returns_observed() -> None:
+    registry = registry_with(REVOKED_PYTHON)
+    result = registry.clear_revocation(REVOKED_PYTHON.key, expected_revision=4)
+    assert result.status is CapabilityRecordStatus.OBSERVED
+    assert result.qualified_at is None
+    assert registry.audit[-1].event_type == "capability.revocation.cleared"
+
+
+def test_ingestion_never_clears_revoked_or_pending_state() -> None:
+    assert registry.ingest((OBSERVED_PYTHON,), existing=(REVOKED_PYTHON,))[0].status is CapabilityRecordStatus.REVOKED
+```
+
+Test direct `REVOKED -> QUALIFIED` rejection, revision conflicts, deterministic list order, assessment preservation, and transaction rollback.
+
+- [ ] **Step 2: Run RED**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\operational\test_capability_registry.py -v -p no:cacheprovider
+```
+
+Expected: `CapabilityRegistry` is absent.
+
+- [ ] **Step 3: Implement registry operations**
+
+```python
+class CapabilityRegistry:
+    def clear_revocation(self, key: CapabilityKey, expected_revision: int) -> CapabilityRecord:
+        with self._uow_factory() as uow:
+            current = uow.capabilities.require(key)
+            if current.status is not CapabilityRecordStatus.REVOKED:
+                raise InvalidCapabilityTransition("clear requires REVOKED")
+            updated = to_observed_after_clear(current, self._clock())
+            uow.capabilities.put(updated, expected_revision=expected_revision)
+            uow.audit.add(build_revocation_clear_audit(updated, self._id_factory(), self._clock()))
+            uow.commit()
+            return updated
+```
+
+Keep enrollment, trust, authorization, and probes outside the registry.
+
+- [ ] **Step 4: Run GREEN and ingestion regressions**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\operational\test_capability_registry.py tests\operational\test_capability_ingestion.py -q -p no:cacheprovider
+.\.venv\Scripts\python.exe -m pytest -q -m "not postgres_integration" -p no:cacheprovider
+git diff --check
+```
+
+- [ ] **Step 5: Commit**
+
+```powershell
+git add src/orchestrator/operational/capability_registry.py tests/operational/test_capability_registry.py
+git diff --cached --check
+.\.venv\Scripts\python.exe -m pytest tests\operational\test_capability_registry.py tests\operational\test_capability_ingestion.py -q -p no:cacheprovider
+git commit -m "feat: manage operational capability state"
+```
+
+### Task 15: Operational and Qualification Profile Catalog
+
+**Files:**
+- Create: `src/orchestrator/operational/profiles.py`
+- Create: `tests/operational/test_profiles.py`
+
+**Interfaces:**
+- Consumes: operational/qualification profile contracts.
+- Produces: immutable `ProfileCatalog`, initial `x13-windows-local-v0.1-c` profile, and exact qualification profiles for its nine capabilities.
+
+- [ ] **Step 1: Write profile-content RED tests**
+
+```python
+def test_x13_profile_has_exact_required_and_optional_sets() -> None:
+    profile = catalog.operational("x13-windows-local-v0.1-c", "1")
+    assert required_ids(profile) == {
+        "runtime.python", "vcs.git", "shell.powershell", "storage.local", "os.windows",
+    }
+    assert optional_ids(profile) == {
+        "runtime.node", "runtime.npm", "editor.vscode", "container.docker",
+    }
+
+
+def test_cmd_version_probe_is_optional_for_npm_and_vscode() -> None:
+    assert catalog.qualification("runtime.npm", "1").optional_probe_ids == ("runtime.npm.version",)
+    assert catalog.qualification("editor.vscode", "1").optional_probe_ids == ("editor.vscode.version",)
+
+
+def test_initial_profile_ttls_are_explicit_per_capability() -> None:
+    assert {capability_id: catalog.qualification(capability_id, "1").ttl_seconds for capability_id in ALL_CAPABILITY_IDS} == {
+        "runtime.python": 86400, "vcs.git": 86400, "shell.powershell": 86400,
+        "storage.local": 300, "os.windows": 86400, "runtime.node": 3600,
+        "runtime.npm": 3600, "editor.vscode": 3600, "container.docker": 3600,
+    }
+```
+
+Assert this complete profile matrix:
+
+| Capability | Required probes | Optional probes | Dependency |
+|---|---|---|---|
+| `runtime.python` | `runtime.python.presence`, `runtime.python.version`, `runtime.python.runtime_smoke` | none | none |
+| `vcs.git` | `vcs.git.presence`, `vcs.git.version` | none | none |
+| `shell.powershell` | `shell.powershell.presence`, `shell.powershell.version` | none | none |
+| `storage.local` | `storage.local.resource_check`, `storage.local.self_cleaning_write` | none | none |
+| `os.windows` | `os.windows.local_observation` | none | none |
+| `runtime.node` | `runtime.node.presence`, `runtime.node.version` | none | none |
+| `runtime.npm` | `runtime.npm.presence` | `runtime.npm.version` | fresh, qualified `runtime.node` on the same Worker |
+| `editor.vscode` | `editor.vscode.presence` | `editor.vscode.version` | none |
+| `container.docker` | `container.docker.presence`, `container.docker.cli_version` | none | none |
+
+All profiles use `OptionalFailureEffect.DEGRADE`; only npm and VS Code exercise it initially. No initial profile uses `IGNORE`. Assert `storage.local.minimum_free_bytes=104857600`, standard command timeout 5 seconds, PostgreSQL timeout 10 seconds, `max_output_bytes=4096`, exact safety classes/provider constraints, and no duplicate or unknown IDs. The Python smoke probe is fixed and allowlisted. Docker tests CLI version only and never requires a daemon.
+
+- [ ] **Step 2: Run RED**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\operational\test_profiles.py -v -p no:cacheprovider
+```
+
+Expected: profile catalog and initial profiles are absent.
+
+- [ ] **Step 3: Implement the validated catalog and initial profiles**
+
+```python
+INITIAL_PROFILE_ID = "x13-windows-local-v0.1-c"
+INITIAL_PROFILE_VERSION = "1"
+
+class ProfileCatalog:
+    def operational(self, profile_id: str, version: str) -> OperationalProfile:
+        return self._operational[(profile_id, version)]
+
+    def qualification(self, capability_id: str, version: str) -> QualificationProfile:
+        return self._qualification[(capability_id, version)]
+
+    def probe(self, probe_id: str) -> ProbeDefinition:
+        return self._probes[probe_id]
+```
+
+Store declarative contracts only. Reject unknown IDs/versions and duplicate probes; do not hardcode profile rules inside engines.
+
+- [ ] **Step 4: Run GREEN and contract regressions**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\operational\test_profiles.py tests\operational\contracts -q -p no:cacheprovider
+git diff --check
+```
+
+- [ ] **Step 5: Commit**
+
+```powershell
+git add src/orchestrator/operational/profiles.py tests/operational/test_profiles.py
+git diff --cached --check
+.\.venv\Scripts\python.exe -m pytest tests\operational\test_profiles.py tests\operational\contracts -q -p no:cacheprovider
+git commit -m "feat: define operational qualification profiles"
+```
+
+### Task 16: Minimal Probe Environment Policy
+
+**Files:**
+- Create: `src/orchestrator/operational/probe_environment.py`
+- Create: `tests/operational/test_probe_environment.py`
+
+**Interfaces:**
+- Consumes: an injected host-environment mapping and probe declaration.
+- Produces: `MinimalProbeEnvironmentPolicy.build(required_names) -> tuple[EnvironmentEntry, ...]` and adapter conversion to a fresh subprocess mapping.
+
+- [ ] **Step 1: Write environment allowlist RED tests**
+
+```python
+def test_windows_probe_environment_copies_only_explicit_base_names() -> None:
+    host = {"PATH": "p", "SYSTEMROOT": "s", "TOKEN": "secret", "API_KEY": "secret"}
+    entries = policy.build(host, required_names=("PATH", "SYSTEMROOT"))
+    assert entries == (EnvironmentEntry(name="PATH", value="p"), EnvironmentEntry(name="SYSTEMROOT", value="s"))
+    assert "secret" not in repr(entries)
+
+
+def test_unknown_environment_name_is_rejected() -> None:
+    with pytest.raises(ProbeConfigurationError):
+        policy.build({"HOME": "x"}, required_names=("HOME",))
+```
+
+Test exact Windows allowlist `PATH`, `SYSTEMROOT`, `WINDIR`, `TEMP`, `TMP`, `PATHEXT`, case normalization, missing required names, fresh output, and no inherited environment.
+
+- [ ] **Step 2: Run RED**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\operational\test_probe_environment.py -v -p no:cacheprovider
+```
+
+Expected: environment policy is missing.
+
+- [ ] **Step 3: Implement minimal immutable policy**
+
+```python
+WINDOWS_PROBE_ENVIRONMENT = ("PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "PATHEXT")
+
+class MinimalProbeEnvironmentPolicy:
+    def build(self, host: Mapping[str, str], required_names: tuple[str, ...]) -> tuple[EnvironmentEntry, ...]:
+        requested = canonical_names(required_names)
+        if not set(requested) <= set(WINDOWS_PROBE_ENVIRONMENT):
+            raise ProbeConfigurationError("probe environment name is not allowed")
+        return tuple(EnvironmentEntry(name=name, value=host[name]) for name in requested)
+```
+
+Keep mutable mapping construction inside the subprocess adapter, immediately before invocation.
+
+- [ ] **Step 4: Run GREEN and privacy regressions**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\operational\test_probe_environment.py -q -p no:cacheprovider
+.\.venv\Scripts\python.exe -m pytest tests\infrastructure\discovery\test_runner.py -q -p no:cacheprovider
+git diff --check
+```
+
+- [ ] **Step 5: Commit**
+
+```powershell
+git add src/orchestrator/operational/probe_environment.py tests/operational/test_probe_environment.py
+git diff --cached --check
+.\.venv\Scripts\python.exe -m pytest tests\operational\test_probe_environment.py tests\infrastructure\discovery\test_runner.py -q -p no:cacheprovider
+git commit -m "feat: restrict qualification probe environment"
+```
+
+### Task 17: Safe Probe Runner
+
+**Files:**
+- Create: `src/orchestrator/infrastructure/operational/probes.py`
+- Create: `tests/infrastructure/operational/test_probe_runner.py`
+
+**Interfaces:**
+- Consumes: `ProbeDefinition`, profile allowlist, minimal environment entries, clock/ID factories, and an injected subprocess supplier.
+- Produces: `SafeProbeRunner.run(definition, provider, environment) -> ProbeResult`.
+
+- [ ] **Step 1: Write runner safety and outcome RED tests**
+
+```python
+def test_runner_uses_sequence_shell_false_timeout_and_controlled_cwd() -> None:
+    result = runner.run(VERSION_PROBE, PYTHON_PROVIDER, MINIMAL_ENV)
+    assert result.outcome is ProbeOutcome.PASS
+    invocation.assert_called_once_with(
+        (PYTHON_PATH, "--version"), shell=False, timeout=5,
+        cwd=CONTROLLED_CWD, env=EXPECTED_ENV, capture_output=True,
+    )
+
+
+def test_cmd_provider_never_falls_back_to_shell() -> None:
+    result = runner.run(VERSION_PROBE, NPM_CMD_PROVIDER, MINIMAL_ENV)
+    assert result.outcome is ProbeOutcome.UNSUPPORTED
+    invocation.assert_not_called()
+```
+
+Cover allowlist rejection, one invocation at a time, the 5-second standard timeout, truncation/rejection at 4096 raw bytes before decode, a sanitized diagnostic excerpt capped at 512 characters, invalid output, permission error, missing executable, digest policy, cleanup of raw output, and UTC timestamps. Add explicit `.CMD` cases where npm/VS Code presence passes but version is `UNSUPPORTED`; never invoke `cmd.exe /c` or `shell=True`.
+
+- [ ] **Step 2: Run RED**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\infrastructure\operational\test_probe_runner.py -v -p no:cacheprovider
+```
+
+Expected: `SafeProbeRunner` is missing.
+
+- [ ] **Step 3: Implement the restricted adapter**
+
+```python
+class SafeProbeRunner:
+    def run(self, definition: ProbeDefinition, provider: ProviderHandle, environment: tuple[EnvironmentEntry, ...]) -> ProbeResult:
+        if definition.command_id not in self._allowlist:
+            raise ProbeConfigurationError("probe command is not allowed")
+        with self._single_invocation_lock:
+            return self._invoke_without_shell(definition, provider, environment)
+```
+
+No API accepts a shell command string. Do not reuse `DiscoveryCommandRunner` if doing so would mix allowlists or evidence taxonomies; shared private normalization helpers are allowed after tests pass.
+
+- [ ] **Step 4: Run GREEN and discovery-runner regressions**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\infrastructure\operational\test_probe_runner.py tests\infrastructure\discovery\test_runner.py -q -p no:cacheprovider
+.\.venv\Scripts\python.exe -m pytest -q -m "not postgres_integration" -p no:cacheprovider
+git diff --check
+```
+
+- [ ] **Step 5: Commit**
+
+```powershell
+git add src/orchestrator/infrastructure/operational/probes.py tests/infrastructure/operational/test_probe_runner.py
+git diff --cached --check
+.\.venv\Scripts\python.exe -m pytest tests\infrastructure\operational\test_probe_runner.py tests\infrastructure\discovery\test_runner.py -q -p no:cacheprovider
+git commit -m "feat: run approved qualification probes safely"
+```
+
+### Task 18: Local Storage Self-Cleaning Probe
+
+**Files:**
+- Create: `src/orchestrator/infrastructure/operational/storage_probe.py`
+- Create: `tests/infrastructure/operational/test_storage_probe.py`
+
+**Interfaces:**
+- Consumes: configured Orchestrator state directory, thresholds, injected filesystem operations, clock/ID factories.
+- Produces: `LocalStorageProbe.resource_check() -> ProbeResult` and `LocalStorageProbe.self_cleaning_write() -> ProbeResult` for the two required `storage.local` probes.
+
+- [ ] **Step 1: Write safe-mutation RED tests**
+
+```python
+def test_storage_probe_creates_reads_and_deletes_only_own_temp_file(tmp_path) -> None:
+    result = probe_for(tmp_path).self_cleaning_write()
+    assert result.outcome is ProbeOutcome.PASS
+    assert tuple(tmp_path.iterdir()) == ()
+
+
+def test_storage_probe_rejects_path_outside_configured_root(tmp_path) -> None:
+    with pytest.raises(ProbeConfigurationError):
+        probe_for(tmp_path, requested_path=tmp_path.parent / "user-file").self_cleaning_write()
+
+
+def test_resource_check_requires_exactly_100_mib_free(tmp_path) -> None:
+    result = probe_for(tmp_path, free_bytes=104857599).resource_check()
+    assert result.outcome is ProbeOutcome.FAIL
+    assert result.failure_code is ProbeFailureCode.RESOURCE_INSUFFICIENT
+```
+
+Cover read-back mismatch, permission denied, insufficient free bytes, cleanup after read/write failure, cleanup failure as `ERROR`, generated filenames, symlink/reparse escape rejection, and no user path in evidence.
+
+- [ ] **Step 2: Run RED**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\infrastructure\operational\test_storage_probe.py -v -p no:cacheprovider
+```
+
+Expected: local storage probe is absent.
+
+- [ ] **Step 3: Implement controlled create/read/delete**
+
+```python
+def self_cleaning_write(self) -> ProbeResult:
+    root = self._validated_application_root()
+    temporary = root / self._generated_filename()
+    try:
+        self._write_new(temporary, self._sentinel)
+        self._verify_read_back(temporary, self._sentinel)
+        return self._pass_result()
+    finally:
+        self._remove_probe_file(temporary)
+```
+
+Implement `resource_check()` separately to validate the application data directory, accessibility, and `minimum_free_bytes=104857600` from the `storage.local` profile. The self-cleaning method owns its generated path and file and verifies cleanup. Neither method receives an arbitrary target from an agent or user payload.
+
+- [ ] **Step 4: Run GREEN and privacy regressions**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\infrastructure\operational\test_storage_probe.py -q -p no:cacheprovider
+.\.venv\Scripts\python.exe -m pytest tests\infrastructure\persistence -q -p no:cacheprovider
+git diff --check
+```
+
+- [ ] **Step 5: Commit**
+
+```powershell
+git add src/orchestrator/infrastructure/operational/storage_probe.py tests/infrastructure/operational/test_storage_probe.py
+git diff --cached --check
+.\.venv\Scripts\python.exe -m pytest tests\infrastructure\operational\test_storage_probe.py tests\infrastructure\persistence -q -p no:cacheprovider
+git commit -m "feat: qualify local storage safely"
+```
+
+### Task 19: PostgreSQL Transaction-Rollback Integrity Probe
+
+**Files:**
+- Create: `src/orchestrator/infrastructure/operational/postgresql/integrity_probe.py`
+- Create: `tests/infrastructure/operational/postgresql/test_integrity_probe_unit.py`
+
+**Interfaces:**
+- Consumes: an injected connection factory, dedicated healthcheck namespace, clock/ID factories.
+- Produces: `PostgreSQLIntegrityProbe.run() -> ProbeResult` with guaranteed rollback.
+
+- [ ] **Step 1: Write transaction-sequence RED tests**
+
+```python
+def test_integrity_probe_begins_writes_sentinel_reads_and_rolls_back(connection) -> None:
+    result = PostgreSQLIntegrityProbe(connection_factory(connection)).run()
+    assert result.outcome is ProbeOutcome.PASS
+    assert connection.calls == ["begin", "write_sentinel", "read_sentinel", "rollback", "close"]
+
+
+def test_unconfirmed_rollback_is_error(connection) -> None:
+    connection.rollback_confirmed = False
+    assert PostgreSQLIntegrityProbe(connection_factory(connection)).run().outcome is ProbeOutcome.ERROR
+```
+
+Verify no business table is referenced, the configured timeout is exactly 10 seconds, rollback runs after every intermediate failure, output is sanitized, and connection close is attempted exactly once.
+
+- [ ] **Step 2: Run RED**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\infrastructure\operational\postgresql\test_integrity_probe_unit.py -v -p no:cacheprovider
+```
+
+Expected: integrity probe adapter is missing.
+
+- [ ] **Step 3: Implement the dedicated rollback probe**
+
+```python
+with connection.begin() as transaction:
+    write_healthcheck_sentinel(connection, sentinel)
+    assert read_healthcheck_sentinel(connection, sentinel)
+    transaction.rollback()
+    require_rollback_confirmation(transaction)
+```
+
+Use only the dedicated operational healthcheck relation created by migration. Never commit the sentinel.
+
+- [ ] **Step 4: Run GREEN and database adapter regressions**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\infrastructure\operational\postgresql\test_integrity_probe_unit.py tests\infrastructure\operational\postgresql\test_database.py -q -p no:cacheprovider
+git diff --check
+```
+
+- [ ] **Step 5: Commit**
+
+```powershell
+git add src/orchestrator/infrastructure/operational/postgresql/integrity_probe.py tests/infrastructure/operational/postgresql/test_integrity_probe_unit.py
+git diff --cached --check
+.\.venv\Scripts\python.exe -m pytest tests\infrastructure\operational\postgresql -q -m "not postgres_integration" -p no:cacheprovider
+git commit -m "feat: probe PostgreSQL integrity with rollback"
+```
+
+### Task 20: Deterministic Qualification Policy
+
+**Files:**
+- Create: `src/orchestrator/operational/qualification_policy.py`
+- Create: `tests/operational/test_qualification_policy.py`
+
+**Interfaces:**
+- Consumes: `QualificationProfile`, canonical `ProbeResult` tuples, and current record.
+- Produces: `DeterministicQualificationPolicy.evaluate(profile, results, current) -> QualificationDecision`.
+
+- [ ] **Step 1: Write the complete decision-table RED tests**
+
+```python
+def test_all_required_pass_qualifies() -> None:
+    decision = policy.evaluate(PROFILE, required_pass_results(PROFILE), OBSERVED_RECORD)
+    assert decision.status is CapabilityRecordStatus.QUALIFIED
+
+
+def test_required_presence_missing_is_unavailable() -> None:
+    result = failed_result("presence", ProbeFailureCode.EXECUTABLE_NOT_FOUND)
+    assert policy.evaluate(PROFILE, (result,), OBSERVED_RECORD).status is CapabilityRecordStatus.UNAVAILABLE
+
+
+def test_required_unsupported_degrades_and_optional_policy_is_explicit() -> None:
+    assert policy.evaluate(PROFILE, (unsupported_required(),), OBSERVED_RECORD).status is CapabilityRecordStatus.DEGRADED
+    assert policy.evaluate(IGNORE_OPTIONAL_PROFILE, required_pass_plus_optional_fail(), OBSERVED_RECORD).status is CapabilityRecordStatus.QUALIFIED
+
+
+def test_npm_cmd_presence_pass_and_unsupported_version_is_degraded() -> None:
+    results = (npm_presence_pass(), npm_version_unsupported())
+    assert policy.evaluate(NPM_PROFILE, results, OBSERVED_NPM).status is CapabilityRecordStatus.DEGRADED
+```
+
+Test missing/duplicate/foreign results, canonical order independence, `REVOKED` short-circuit, future `IGNORE`, initial `DEGRADE`, per-profile TTL output, npm and VS Code `.CMD` presence/version behavior, and identical-input determinism. A degraded optional capability becomes a readiness warning in Task 26 and never a blocker by itself.
+
+- [ ] **Step 2: Run RED**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\operational\test_qualification_policy.py -v -p no:cacheprovider
+```
+
+Expected: policy and immutable internal decision are absent.
+
+- [ ] **Step 3: Implement a pure decision function**
+
+```python
+class DeterministicQualificationPolicy:
+    def evaluate(self, profile: QualificationProfile, results: tuple[ProbeResult, ...], current: CapabilityRecord) -> QualificationDecision:
+        canonical = validate_and_index_results(profile, results)
+        if current.status is CapabilityRecordStatus.REVOKED:
+            return revoked_decision(current)
+        return decide_from_required_then_optional(profile, canonical)
+```
+
+No clock, database, runner, LLM, environment, or exception text enters the policy.
+
+- [ ] **Step 4: Run GREEN and repeat determinism tests**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\operational\test_qualification_policy.py -q -p no:cacheprovider
+.\.venv\Scripts\python.exe -m pytest tests\operational\test_qualification_policy.py -q -p no:cacheprovider
+git diff --check
+```
+
+- [ ] **Step 5: Commit**
+
+```powershell
+git add src/orchestrator/operational/qualification_policy.py tests/operational/test_qualification_policy.py
+git diff --cached --check
+.\.venv\Scripts\python.exe -m pytest tests\operational\test_qualification_policy.py tests\operational\contracts\test_qualification.py -q -p no:cacheprovider
+git commit -m "feat: evaluate qualification deterministically"
+```
+
+### Task 21: Qualification Claim and Start Transaction
+
+**Files:**
+- Create: `src/orchestrator/operational/qualification_engine.py`
+- Create: `tests/operational/test_qualification_claim.py`
+
+**Interfaces:**
+- Consumes: UoW factory, profile catalog, registry record, injected clock/run-ID factory.
+- Produces: `QualificationEngine.start(key, profile_version) -> QualificationRun` with a fixed 120-second lease and no renewal subsystem.
+
+- [ ] **Step 1: Write claim ownership RED tests**
+
+```python
+def test_start_commits_claim_run_and_pending_before_any_probe() -> None:
+    run = engine.start(PYTHON_KEY, "1")
+    assert run.status is QualificationRunStatus.CLAIMED
+    assert uow.committed
+    assert repository.require(PYTHON_KEY).status is CapabilityRecordStatus.QUALIFICATION_PENDING
+    runner.assert_not_called()
+
+
+def test_active_claim_rejects_second_run_without_consuming_probe_ids() -> None:
+    with pytest.raises(ClaimUnavailableError):
+        engine.start(PYTHON_KEY, "1")
+    assert probe_id_factory.calls == 0
+```
+
+Test revoked short-circuit, expected revision, expired-claim replacement, `ABANDONED` predecessor, `lease_expires_at == started_at + 120 seconds`, rollback, and exact ID/clock consumption.
+
+- [ ] **Step 2: Run RED**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\operational\test_qualification_claim.py -v -p no:cacheprovider
+```
+
+Expected: qualification engine is absent.
+
+- [ ] **Step 3: Implement the short start UoW**
+
+```python
+def start(self, key: CapabilityKey, profile_version: str) -> QualificationRun:
+    now = self._utc_clock()
+    with self._uow_factory() as uow:
+        current = uow.capabilities.require_for_update(key)
+        run = uow.qualifications.claim(key, self._run_id_factory(), now, self._lease_until(now))
+        uow.capabilities.put(to_pending(current), expected_revision=current.revision)
+        uow.commit()
+        return run
+```
+
+Do not execute probes before the first commit. There is no lease-renewal subsystem in V0.1-C; completion must prove ownership of the same run ID and an unexpired lease.
+
+- [ ] **Step 4: Run GREEN and repository regressions**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\operational\test_qualification_claim.py tests\operational\test_capability_registry.py -q -p no:cacheprovider
+.\.venv\Scripts\python.exe -m pytest -q -m "not postgres_integration" -p no:cacheprovider
+git diff --check
+```
+
+- [ ] **Step 5: Commit**
+
+```powershell
+git add src/orchestrator/operational/qualification_engine.py tests/operational/test_qualification_claim.py
+git diff --cached --check
+.\.venv\Scripts\python.exe -m pytest tests\operational\test_qualification_claim.py tests\operational\test_capability_registry.py -q -p no:cacheprovider
+git commit -m "feat: claim capability qualification runs"
+```
+
+### Task 22: Probe Execution, Qualification Completion, and Abandonment
+
+**Files:**
+- Modify: `src/orchestrator/operational/qualification_engine.py`
+- Create: `src/orchestrator/operational/qualification_reconciler.py`
+- Create: `tests/operational/test_qualification_completion.py`
+- Create: `tests/operational/test_qualification_reconciler.py`
+
+**Interfaces:**
+- Consumes: claimed run, profile probes, `ProbeRunner`, policy, UoW, ID/clock factories.
+- Produces: `execute(run_id) -> CapabilityAssessment`, terminal run persistence, and expired-run reconciliation.
+
+- [ ] **Step 1: Write no-long-transaction and lost-lease RED tests**
+
+```python
+def test_probes_run_after_claim_transaction_closed() -> None:
+    engine.execute(RUN_ID)
+    assert runner.invocations
+    assert all(not uow.is_open_during_probe for uow in uows)
+
+
+def test_lost_lease_cannot_persist_results_or_assessment() -> None:
+    uow.qualifications.claim_owner = OTHER_RUN_ID
+    with pytest.raises(ClaimLostError):
+        engine.execute(RUN_ID)
+    assert uow.qualifications.results == ()
+    assert uow.qualifications.assessments == ()
+```
+
+Test one-at-a-time ordering, completion within the fixed lease, refusal of late results after expiry or replacement, completed run with degraded assessment, internal failure to `FAILED`, persistence outage leaving an expirable claim, and reconciler `ABANDONED` behavior.
+
+- [ ] **Step 2: Run RED**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\operational\test_qualification_completion.py tests\operational\test_qualification_reconciler.py -v -p no:cacheprovider
+```
+
+Expected: execute/reconcile behavior is missing.
+
+- [ ] **Step 3: Implement staged execution and final UoW**
+
+```python
+results = tuple(self._runner.run(probe, provider, environment) for probe in ordered_probes)
+decision = self._policy.evaluate(profile, results, current)
+with self._uow_factory() as uow:
+    run = uow.qualifications.require_owned_live_run_for_update(run_id, self._utc_clock())
+    uow.qualifications.add_results(results)
+    uow.qualifications.add_assessment(build_assessment(run, decision, results))
+    uow.capabilities.put(apply_decision(current, decision), expected_revision=current.revision)
+    uow.qualifications.complete(run, results)
+    uow.commit()
+```
+
+The reconciler acquires expired rows, marks them `ABANDONED`, and moves orphaned pending records to `OBSERVED` or the latest factual observation under expected revision.
+
+- [ ] **Step 4: Run GREEN and full qualification tests**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\operational\test_qualification_claim.py tests\operational\test_qualification_completion.py tests\operational\test_qualification_reconciler.py tests\operational\test_qualification_policy.py -q -p no:cacheprovider
+.\.venv\Scripts\python.exe -m pytest -q -m "not postgres_integration" -p no:cacheprovider
+git diff --check
+```
+
+- [ ] **Step 5: Commit**
+
+```powershell
+git add src/orchestrator/operational/qualification_engine.py src/orchestrator/operational/qualification_reconciler.py tests/operational/test_qualification_completion.py tests/operational/test_qualification_reconciler.py
+git diff --cached --check
+.\.venv\Scripts\python.exe -m pytest tests\operational\test_qualification_claim.py tests\operational\test_qualification_completion.py tests\operational\test_qualification_reconciler.py tests\operational\test_qualification_policy.py -q -p no:cacheprovider
+git commit -m "feat: complete recoverable qualification runs"
+```
+
+### Task 23: Qualification Freshness and Requalification Triggers
+
+**Files:**
+- Create: `src/orchestrator/operational/qualification_freshness.py`
+- Create: `tests/operational/test_qualification_freshness.py`
+
+**Interfaces:**
+- Consumes: `CapabilityRecord`, current provider/dependency/Worker fingerprints, profile version, UTC now.
+- Produces: pure `is_qualification_fresh()` and `requalification_reasons()`.
+
+- [ ] **Step 1: Write freshness matrix RED tests**
+
+```python
+@pytest.mark.parametrize("change", ["ttl", "provider", "dependency", "worker", "profile"])
+def test_each_material_change_requires_requalification(change) -> None:
+    current = changed_freshness_input(change)
+    assert not is_qualification_fresh(**current)
+    assert requalification_reasons(**current)
+
+
+def test_freshness_query_never_mutates_qualified_record() -> None:
+    before = QUALIFIED_RECORD.model_dump_json()
+    assert is_qualification_fresh(QUALIFIED_RECORD, CURRENT_FACTS, UTC_NOW)
+    assert QUALIFIED_RECORD.model_dump_json() == before
+```
+
+Test `now < valid_until`, equality as expired, explicit requalification, prior degraded, revoked exclusion, and canonical reason order.
+
+- [ ] **Step 2: Run RED**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\operational\test_qualification_freshness.py -v -p no:cacheprovider
+```
+
+Expected: freshness functions are missing.
+
+- [ ] **Step 3: Implement pure freshness comparison**
+
+```python
+def is_qualification_fresh(record: CapabilityRecord, facts: CurrentQualificationFacts, now: datetime) -> bool:
+    require_utc_datetime(now)
+    return (
+        record.status is CapabilityRecordStatus.QUALIFIED
+        and now < record.valid_until
+        and record.qualification_profile_version == facts.profile_version
+        and record.provider_fingerprint == facts.provider_fingerprint
+        and record.dependency_fingerprint == facts.dependency_fingerprint
+        and record.worker_fingerprint == facts.worker_fingerprint
+    )
+```
+
+No repository write occurs during freshness evaluation.
+
+- [ ] **Step 4: Run GREEN and qualification regressions**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\operational\test_qualification_freshness.py tests\operational\test_qualification_policy.py -q -p no:cacheprovider
+git diff --check
+```
+
+- [ ] **Step 5: Commit**
+
+```powershell
+git add src/orchestrator/operational/qualification_freshness.py tests/operational/test_qualification_freshness.py
+git diff --cached --check
+.\.venv\Scripts\python.exe -m pytest tests\operational\test_qualification_freshness.py tests\operational\test_qualification_policy.py -q -p no:cacheprovider
+git commit -m "feat: derive qualification freshness"
+```
+
+### Task 24: Readiness Policy and Local Checks
+
+**Files:**
+- Create: `src/orchestrator/operational/readiness_policy.py`
+- Create: `src/orchestrator/operational/readiness_checks.py`
+- Create: `tests/operational/test_readiness_policy.py`
+- Create: `tests/operational/test_readiness_local_checks.py`
+
+**Interfaces:**
+- Consumes: identity snapshot, security context, Worker, `HealthState`, EventBus current-run state, config, profile catalog.
+- Produces: initial `OperationalReadinessPolicy`, pure report-status derivation, and checks for identity, security, worker continuity, worker health, event pipeline, and configuration integrity.
+
+- [ ] **Step 1: Write required-check and status RED tests**
+
+```python
+def test_policy_has_exact_eleven_required_checks() -> None:
+    assert INITIAL_READINESS_POLICY.required_check_ids == (
+        "configuration_integrity", "database_connectivity", "database_schema",
+        "event_pipeline", "identity", "persistence_integrity",
+        "qualification_freshness", "required_capabilities", "security",
+        "worker_continuity", "worker_health",
+    )
+
+
+def test_initial_readiness_report_ttl_is_120_seconds() -> None:
+    assert INITIAL_READINESS_POLICY.report_ttl_seconds == 120
+
+
+def test_worker_warning_passes_but_degraded_fails() -> None:
+    assert worker_health_check(worker_with(HealthState.WARNING)).status is ReadinessCheckStatus.PASS
+    assert worker_health_check(worker_with(HealthState.DEGRADED)).status is ReadinessCheckStatus.FAIL
+```
+
+Test revoked trust, low non-revoked trust, duplicate Worker, identity mismatch, zero subscribers, partial publication failure, invalid profile/config, and unexpected-check error mapping without exception text.
+
+- [ ] **Step 2: Run RED**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\operational\test_readiness_policy.py tests\operational\test_readiness_local_checks.py -v -p no:cacheprovider
+```
+
+Expected: readiness policy and checks are absent.
+
+- [ ] **Step 3: Implement initial policy and focused check functions**
+
+```python
+def derive_overall_status(checks: tuple[ReadinessCheck, ...]) -> OperationalReadinessStatus:
+    if any(check.requirement is RequirementLevel.REQUIRED and check.status is ReadinessCheckStatus.FAIL for check in checks):
+        return OperationalReadinessStatus.NOT_READY
+    if any(check.requirement is RequirementLevel.OPTIONAL and check.status is ReadinessCheckStatus.WARNING for check in checks):
+        return OperationalReadinessStatus.READY_WITH_WARNINGS
+    return OperationalReadinessStatus.READY_ELIGIBLE
+```
+
+Each check receives only its required inputs and one injected evaluation timestamp. Event pipeline checks current-run delivery state and never includes `runtime.ready`.
+
+- [ ] **Step 4: Run GREEN and V0.1-B health/event regressions**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\operational\test_readiness_policy.py tests\operational\test_readiness_local_checks.py tests\workers\test_health.py tests\infrastructure\events\test_bus.py -q -p no:cacheprovider
+.\.venv\Scripts\python.exe -m pytest -q -m "not postgres_integration" -p no:cacheprovider
+git diff --check
+```
+
+- [ ] **Step 5: Commit**
+
+```powershell
+git add src/orchestrator/operational/readiness_policy.py src/orchestrator/operational/readiness_checks.py tests/operational/test_readiness_policy.py tests/operational/test_readiness_local_checks.py
+git diff --cached --check
+.\.venv\Scripts\python.exe -m pytest tests\operational\test_readiness_policy.py tests\operational\test_readiness_local_checks.py tests\workers\test_health.py tests\infrastructure\events\test_bus.py -q -p no:cacheprovider
+git commit -m "feat: evaluate local readiness checks"
+```
+
+### Task 25: Database Readiness Checks
+
+**Files:**
+- Modify: `src/orchestrator/operational/readiness_checks.py`
+- Create: `tests/operational/test_readiness_database_checks.py`
+
+**Interfaces:**
+- Consumes: connection probe, schema reader/policy, rollback integrity probe, UTC timestamp.
+- Produces: `database_connectivity`, `database_schema`, and `persistence_integrity` checks.
+
+- [ ] **Step 1: Write database-check RED tests**
+
+```python
+def test_connectivity_requires_real_transactional_read_and_close() -> None:
+    check = database_connectivity_check(SUCCESSFUL_CONNECTION_PROBE, UTC_NOW)
+    assert check.status is ReadinessCheckStatus.PASS
+    assert SUCCESSFUL_CONNECTION_PROBE.calls == ("connect", "begin", "select", "rollback", "close")
+
+
+def test_schema_mismatch_and_integrity_failure_are_distinct() -> None:
+    assert database_schema_check(("wrong",), POLICY, UTC_NOW).failure_code is ReadinessFailureCode.SCHEMA_INCOMPATIBLE
+    assert persistence_integrity_check(FAILED_ROLLBACK_PROBE, UTC_NOW).failure_code is ReadinessFailureCode.PERSISTENCE_INTEGRITY_FAILED
+```
+
+Test TCP-only success rejection, unavailable database, missing/multiple revisions, no auto-migration, rollback failure, and secret sanitization.
+
+- [ ] **Step 2: Run RED**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\operational\test_readiness_database_checks.py -v -p no:cacheprovider
+```
+
+Expected: database check functions are missing.
+
+- [ ] **Step 3: Implement exact fail-closed adapters**
+
+```python
+def database_schema_check(reader: SchemaRevisionReader, required: str, now: datetime) -> ReadinessCheck:
+    current = reader.current_revision()
+    passed = schema_is_compatible(required, current, SchemaCompatibilityPolicy.EXACT_REVISION)
+    return required_check("database_schema", passed, ReadinessFailureCode.SCHEMA_INCOMPATIBLE, now)
+```
+
+All external failures become stable readiness codes; never expose driver text or run Alembic.
+
+- [ ] **Step 4: Run GREEN and database unit regressions**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\operational\test_readiness_database_checks.py tests\infrastructure\operational\postgresql -q -m "not postgres_integration" -p no:cacheprovider
+git diff --check
+```
+
+- [ ] **Step 5: Commit**
+
+```powershell
+git add src/orchestrator/operational/readiness_checks.py tests/operational/test_readiness_database_checks.py
+git diff --cached --check
+.\.venv\Scripts\python.exe -m pytest tests\operational\test_readiness_database_checks.py tests\infrastructure\operational\postgresql -q -m "not postgres_integration" -p no:cacheprovider
+git commit -m "feat: verify database readiness"
+```
+
+### Task 26: Capability Readiness Checks and Report Assembly
+
+**Files:**
+- Modify: `src/orchestrator/operational/readiness_checks.py`
+- Create: `src/orchestrator/operational/readiness_report.py`
+- Create: `tests/operational/test_readiness_capabilities.py`
+- Create: `tests/operational/test_readiness_report.py`
+
+**Interfaces:**
+- Consumes: operational profile, current provider records, freshness function, readiness policy, ID/clock factories.
+- Produces: required capability/freshness checks, optional capability checks, and canonical immutable report assembly.
+
+- [ ] **Step 1: Write required/optional matrix RED tests**
+
+```python
+def test_every_required_capability_must_be_qualified_and_fresh() -> None:
+    checks = capability_checks(PROFILE, records_with_expired_python(), FACTS, UTC_NOW)
+    assert find_check(checks, "qualification_freshness").status is ReadinessCheckStatus.FAIL
+
+
+def test_optional_problem_yields_warning_not_blocker() -> None:
+    report = assemble_report(checks=required_passes_plus_optional_docker_warning())
+    assert report.overall_status is OperationalReadinessStatus.READY_WITH_WARNINGS
+    assert report.blockers == ()
+    assert report.warnings == ("optional_capability.container.docker",)
+```
+
+Test every non-qualified status, historical-but-absent provider, multiple providers, expired boundary, sorted checks/evidence, blockers/warnings projections, report TTL, and policy/profile versions.
+
+- [ ] **Step 2: Run RED**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\operational\test_readiness_capabilities.py tests\operational\test_readiness_report.py -v -p no:cacheprovider
+```
+
+Expected: capability checks and report assembler are absent.
+
+- [ ] **Step 3: Implement exact checks and assembler**
+
+```python
+def assemble_report(inputs: ReadinessReportInputs) -> OperationalReadinessReport:
+    checks = tuple(sorted(inputs.checks, key=lambda check: check.check_id))
+    blockers = tuple(check.check_id for check in checks if check.requirement is RequirementLevel.REQUIRED and check.status is ReadinessCheckStatus.FAIL)
+    warnings = tuple(check.check_id for check in checks if check.requirement is RequirementLevel.OPTIONAL and check.status is ReadinessCheckStatus.WARNING)
+    return OperationalReadinessReport(
+        report_id=inputs.report_id,
+        system_identity_id=inputs.system_identity_id,
+        worker_id=inputs.worker_id,
+        evaluation_started_at=inputs.started_at,
+        evaluation_completed_at=inputs.completed_at,
+        policy_version=inputs.policy.policy_version,
+        operational_profile_id=inputs.profile.profile_id,
+        operational_profile_version=inputs.profile.profile_version,
+        overall_status=derive_overall_status(checks),
+        valid_until=inputs.completed_at + timedelta(seconds=inputs.policy.report_ttl_seconds),
+        checks=checks, blockers=blockers, warnings=warnings,
+        evidence=canonical_evidence(inputs.evidence),
+    )
+```
+
+- [ ] **Step 4: Run GREEN and policy regressions**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\operational\test_readiness_capabilities.py tests\operational\test_readiness_report.py tests\operational\test_readiness_policy.py -q -p no:cacheprovider
+.\.venv\Scripts\python.exe -m pytest -q -m "not postgres_integration" -p no:cacheprovider
+git diff --check
+```
+
+- [ ] **Step 5: Commit**
+
+```powershell
+git add src/orchestrator/operational/readiness_checks.py src/orchestrator/operational/readiness_report.py tests/operational/test_readiness_capabilities.py tests/operational/test_readiness_report.py
+git diff --cached --check
+.\.venv\Scripts\python.exe -m pytest tests\operational\test_readiness_capabilities.py tests\operational\test_readiness_report.py tests\operational\test_readiness_policy.py -q -p no:cacheprovider
+git commit -m "feat: assemble operational readiness reports"
+```
+
+### Task 27: Operational Readiness Verifier and Claims
+
+**Files:**
+- Create: `src/orchestrator/operational/readiness_verifier.py`
+- Create: `tests/operational/test_readiness_verifier.py`
+- Create: `tests/operational/test_readiness_database_unavailable.py`
+
+**Interfaces:**
+- Consumes: all readiness checks, UoW, EventBus, policy/profile, runtime snapshot, repositories, ID/clock factories.
+- Produces: `OperationalReadinessVerifier.evaluate(context) -> OperationalReadinessReport` with persisted or explicit transient behavior.
+
+- [ ] **Step 1: Write staged-transaction and outage RED tests**
+
+```python
+def test_verifier_commits_claim_before_running_checks_and_persists_report_after() -> None:
+    report = verifier.evaluate(CONTEXT)
+    assert lifecycle.calls == ("claim_commit", "checks_without_claim_transaction", "report_commit")
+    assert readiness_repository.exists(report.report_id)
+
+
+def test_database_outage_returns_transient_not_ready_and_never_invokes_gate() -> None:
+    report = unavailable_verifier.evaluate(CONTEXT)
+    assert report.overall_status is OperationalReadinessStatus.NOT_READY
+    assert not readiness_repository.exists(report.report_id)
+    ready_gate.assert_not_called()
+    assert published.event_type == "operational.readiness.unavailable"
+```
+
+Test duplicate active evaluation, `lease_expires_at == started_at + 120 seconds`, expired claim abandonment, lost/replaced claim before final commit, all eleven checks, optional checks, sanitized outage event, event failure logging once, and report-ID repository confirmation. There is no readiness lease-renewal subsystem.
+
+- [ ] **Step 2: Run RED**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\operational\test_readiness_verifier.py tests\operational\test_readiness_database_unavailable.py -v -p no:cacheprovider
+```
+
+Expected: verifier is missing.
+
+- [ ] **Step 3: Implement the verifier without repair behavior**
+
+```python
+def evaluate(self, context: ReadinessContext) -> OperationalReadinessReport:
+    started_at = self._utc_clock()
+    if not self._database_probe.available():
+        return self._transient_database_unavailable_report(context, started_at)
+    run = self._claim_and_commit(context, started_at)
+    checks = self._run_checks_without_claim_transaction(context)
+    report = self._assemble(context, run, checks)
+    self._persist_if_still_owner(run, report)
+    return report
+```
+
+Do not qualify, migrate, elevate trust, transition state, authorize, or repair.
+
+- [ ] **Step 4: Run GREEN and all readiness tests**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\operational\test_readiness_verifier.py tests\operational\test_readiness_database_unavailable.py tests\operational\test_readiness_policy.py tests\operational\test_readiness_local_checks.py tests\operational\test_readiness_database_checks.py tests\operational\test_readiness_capabilities.py tests\operational\test_readiness_report.py -q -p no:cacheprovider
+.\.venv\Scripts\python.exe -m pytest -q -m "not postgres_integration" -p no:cacheprovider
+git diff --check
+```
+
+- [ ] **Step 5: Commit**
+
+```powershell
+git add src/orchestrator/operational/readiness_verifier.py tests/operational/test_readiness_verifier.py tests/operational/test_readiness_database_unavailable.py
+git diff --cached --check
+.\.venv\Scripts\python.exe -m pytest tests\operational\test_readiness_verifier.py tests\operational\test_readiness_database_unavailable.py tests\operational\test_readiness_policy.py tests\operational\test_readiness_local_checks.py tests\operational\test_readiness_database_checks.py tests\operational\test_readiness_capabilities.py tests\operational\test_readiness_report.py -q -p no:cacheprovider
+git commit -m "feat: verify operational readiness"
+```
+
+### Task 28: FoundationRuntime READY Transition Extension
+
+**Files:**
+- Modify: `src/orchestrator/runtime/bootstrap.py`
+- Modify: `tests/runtime/test_bootstrap.py`
+
+**Interfaces:**
+- Consumes: existing V0.1-B `FoundationRuntime.transition_to()`.
+- Produces: the single new allowed transition `INITIALIZING -> READY`; no other transition changes.
+
+- [ ] **Step 1: Add a precise RED transition-table test**
+
+```python
+def test_v01c_adds_only_initializing_to_ready() -> None:
+    runtime = FoundationRuntime()
+    runtime.transition_to(SystemState.INITIALIZING)
+    runtime.transition_to(SystemState.READY)
+    assert runtime.state is SystemState.READY
+
+    for source in (SystemState.CREATED, SystemState.DEGRADED, SystemState.LOCKED, SystemState.FAILED):
+        runtime = runtime_in_state(source)
+        with pytest.raises(RuntimeError):
+            runtime.transition_to(SystemState.READY)
+```
+
+Retain every V0.1-B transition test, including same-state behavior and terminal states.
+
+- [ ] **Step 2: Run RED**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\runtime\test_bootstrap.py::test_v01c_adds_only_initializing_to_ready -v -p no:cacheprovider
+```
+
+Expected: `INITIALIZING -> READY` raises the existing invalid-transition `RuntimeError`.
+
+- [ ] **Step 3: Add only READY to the INITIALIZING target set**
+
+```python
+SystemState.INITIALIZING: frozenset(
+    {SystemState.DEGRADED, SystemState.LOCKED, SystemState.FAILED, SystemState.READY},
+),
+```
+
+Do not add any other transition or direct `_state` write.
+
+- [ ] **Step 4: Run GREEN and runtime regressions**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\runtime\test_bootstrap.py tests\runtime\test_local_runtime.py -q -p no:cacheprovider
+.\.venv\Scripts\python.exe -m pytest -q -m "not postgres_integration" -p no:cacheprovider
+git diff --check
+```
+
+- [ ] **Step 5: Commit**
+
+```powershell
+git add src/orchestrator/runtime/bootstrap.py tests/runtime/test_bootstrap.py
+git diff --cached --check
+.\.venv\Scripts\python.exe -m pytest tests\runtime\test_bootstrap.py tests\runtime\test_local_runtime.py -q -p no:cacheprovider
+git commit -m "feat: permit gated runtime readiness"
+```
+
+### Task 29: READY Gate Decisions, Events, and Transition Application
+
+**Files:**
+- Create: `src/orchestrator/operational/ready_gate.py`
+- Create: `tests/operational/test_ready_gate.py`
+- Create: `tests/operational/test_ready_gate_failures.py`
+
+**Interfaces:**
+- Consumes: persisted readiness report, FoundationRuntime, EventBus, UoW, active policy/profile/identities, injected ID/clock factories.
+- Produces: `ReadyGate.evaluate(report, context) -> ReadyGateDecision` and the only runtime transition request.
+
+- [ ] **Step 1: Write precondition, denial, grant, and ordering RED tests**
+
+```python
+def test_invalid_runtime_state_has_zero_side_effects() -> None:
+    with pytest.raises(RuntimeError):
+        gate.evaluate(ELIGIBLE_REPORT, context_with_state(SystemState.READY))
+    assert id_factory.calls == clock.calls == 0
+    assert uow_factory.calls == event_bus.calls == 0
+
+
+def test_grant_orders_persistence_event_transition_application_and_ready_event() -> None:
+    decision = gate.evaluate(ELIGIBLE_REPORT, INITIALIZING_CONTEXT)
+    assert decision.outcome is ReadyGateOutcome.GRANTED
+    assert lifecycle.calls == (
+        "decision_pending_commit", "ready_gate.evaluated", "ready_gate.granted",
+        "transition_ready", "transition_applied_commit", "runtime.ready",
+    )
+```
+
+Test every denial code and canonical order, stale report boundary, identity/Worker/profile/policy mismatch, unpersisted report rejection before grant, zero subscribers, partial delivery, decision persistence failure, failed transition, APPLIED persistence failure, and `runtime.ready` failure without rollback.
+
+- [ ] **Step 2: Run RED**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\operational\test_ready_gate.py tests\operational\test_ready_gate_failures.py -v -p no:cacheprovider
+```
+
+Expected: ReadyGate service is absent.
+
+- [ ] **Step 3: Implement the exact gate flow**
+
+```python
+def evaluate(self, report: OperationalReadinessReport, context: ReadyGateContext) -> ReadyGateDecision:
+    self._require_initializing_before_effects(context.foundation_runtime)
+    decision_time = self._utc_clock()
+    reasons = self._evaluate_report(report, context, decision_time)
+    if reasons:
+        return self._persist_and_publish_denial(report, context, decision_time, reasons)
+    decision, transition = self._persist_grant_and_pending(report, context, decision_time)
+    self._publish_pre_transition_events(decision, context)
+    context.foundation_runtime.transition_to(SystemState.READY)
+    self._mark_applied(transition)
+    self._publish_runtime_ready(decision, transition, context)
+    return decision
+```
+
+Event payloads use `primary_reason_code` and `reason_code_count`; they include no evidence or secrets. Publication failure before READY marks transition failed. Failure after APPLIED never rolls READY back.
+
+- [ ] **Step 4: Run GREEN and runtime/event regressions**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\operational\test_ready_gate.py tests\operational\test_ready_gate_failures.py tests\runtime\test_bootstrap.py tests\infrastructure\events\test_bus.py -q -p no:cacheprovider
+.\.venv\Scripts\python.exe -m pytest -q -m "not postgres_integration" -p no:cacheprovider
+git diff --check
+```
+
+- [ ] **Step 5: Commit**
+
+```powershell
+git add src/orchestrator/operational/ready_gate.py tests/operational/test_ready_gate.py tests/operational/test_ready_gate_failures.py
+git diff --cached --check
+.\.venv\Scripts\python.exe -m pytest tests\operational\test_ready_gate.py tests\operational\test_ready_gate_failures.py tests\runtime\test_bootstrap.py tests\infrastructure\events\test_bus.py -q -p no:cacheprovider
+git commit -m "feat: gate operational ready transition"
+```
+
+### Task 30: Pending Transition Reconciliation and Operational Wiring
+
+**Files:**
+- Create: `src/orchestrator/operational/ready_transition_reconciler.py`
+- Create: `src/orchestrator/operational/runtime.py`
+- Modify: `src/orchestrator/runtime/local_runtime.py`
+- Create: `tests/operational/test_ready_transition_reconciler.py`
+- Create: `tests/operational/test_operational_runtime.py`
+- Modify: `tests/runtime/test_local_runtime.py`
+
+**Interfaces:**
+- Consumes: LocalRuntimeSnapshot, ingestor, registry, reconcilers, qualification engine, readiness verifier, ReadyGate, UoW, factories.
+- Produces: `OperationalRuntime.evaluate(snapshot) -> OperationalReadinessReport` and productive construction without a second state machine.
+
+- [ ] **Step 1: Write two-phase runtime and reconciliation RED tests**
+
+```python
+def test_previous_boot_pending_is_abandoned_and_never_applied() -> None:
+    reconciler.reconcile(current_boot_id=NEW_BOOT_ID)
+    assert repository.require(OLD_TRANSITION_ID).status is ReadyTransitionStatus.ABANDONED
+    foundation.transition_to.assert_not_called()
+
+
+def test_operational_runtime_orders_ingest_qualify_verify_gate() -> None:
+    report = runtime.evaluate(LOCAL_SNAPSHOT)
+    assert lifecycle.calls == (
+        "reconcile", "ingest", "qualify_required", "verify_readiness", "ready_gate",
+    )
+    assert report.overall_status in {
+        OperationalReadinessStatus.READY_ELIGIBLE,
+        OperationalReadinessStatus.READY_WITH_WARNINGS,
+    }
+```
+
+Test no prior READY inheritance, database-unavailable short circuit before gate, optional qualification warnings, failure propagation without unauthorized state writes, factory injection, and preserved V0.1-B LocalRuntime behavior.
+
+- [ ] **Step 2: Run RED**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\operational\test_ready_transition_reconciler.py tests\operational\test_operational_runtime.py -v -p no:cacheprovider
+```
+
+Expected: reconciler and operational runtime are absent.
+
+- [ ] **Step 3: Implement orchestration and productive factory boundary**
+
+```python
+def evaluate(self, snapshot: LocalRuntimeSnapshot) -> OperationalReadinessReport:
+    self._transition_reconciler.reconcile(self._boot_id)
+    records = self._capability_registry.ingest(snapshot)
+    self._qualification_reconciler.reconcile()
+    self._qualify_required_and_due_optional(records)
+    report = self._readiness_verifier.evaluate(self._context(snapshot))
+    if self._readiness_repository.exists(report.report_id):
+        self._ready_gate.evaluate(report, self._gate_context(snapshot))
+    return report
+```
+
+Wire operational services after successful LocalRuntime bootstrap. Keep FoundationRuntime as sole state owner and preserve JSON identity/Worker repositories.
+
+- [ ] **Step 4: Run GREEN and all non-PostgreSQL regressions**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\operational\test_ready_transition_reconciler.py tests\operational\test_operational_runtime.py tests\runtime\test_local_runtime.py tests\integration\test_two_boot.py -q -p no:cacheprovider
+.\.venv\Scripts\python.exe -m pytest -q -m "not postgres_integration" -p no:cacheprovider
+git diff --check
+```
+
+- [ ] **Step 5: Commit**
+
+```powershell
+git add src/orchestrator/operational/ready_transition_reconciler.py src/orchestrator/operational/runtime.py src/orchestrator/runtime/local_runtime.py tests/operational/test_ready_transition_reconciler.py tests/operational/test_operational_runtime.py tests/runtime/test_local_runtime.py
+git diff --cached --check
+.\.venv\Scripts\python.exe -m pytest -q -m "not postgres_integration" -p no:cacheprovider
+git commit -m "feat: integrate operational readiness runtime"
+```
+
+### Task 31: Real PostgreSQL, Two-Boot READY, and Failure-Injection Gate
+
+**Files:**
+- Create: `tests/integration/postgresql/conftest.py`
+- Create: `tests/integration/postgresql/test_migrations.py`
+- Create: `tests/integration/postgresql/test_repositories.py`
+- Create: `tests/integration/postgresql/test_concurrency.py`
+- Create: `tests/integration/test_v01c_two_boot_ready.py`
+- Create: `tests/integration/test_v01c_failure_injection.py`
+- Create: `scripts/verify_v01c.py`
+
+**Interfaces:**
+- Consumes: complete V0.1-C production wiring and `ORCHESTRATOR_TEST_POSTGRES_DSN`.
+- Produces: mandatory real-PostgreSQL contract gate, Two-Boot READY proof, and final failure matrix.
+
+- [ ] **Step 1: Write the mandatory PostgreSQL fixtures and failing contract tests**
+
+```python
+@pytest.fixture(scope="session")
+def postgres_dsn() -> str:
+    value = os.environ.get("ORCHESTRATOR_TEST_POSTGRES_DSN")
+    if not value:
+        pytest.fail("ORCHESTRATOR_TEST_POSTGRES_DSN is required for the V0.1-C gate")
+    return value
+
+
+@pytest.mark.postgres_integration
+def test_real_postgresql_migration_uow_concurrency_and_rollback(postgres_dsn) -> None:
+    database = migrated_isolated_database(postgres_dsn)
+    assert database.current_revision() == ("0001_v01c_operational_core",)
+    assert_real_repository_contracts(database)
+    assert_claim_contention_and_lease_recovery(database)
+    assert_integrity_probe_leaves_no_sentinel(database)
+```
+
+The fixture creates an isolated schema/database namespace and cleans it without logging the DSN. RED must reflect missing or incorrect real adapter behavior, never SQLite success.
+
+- [ ] **Step 2: Write Two-Boot READY and failure-injection tests before fixes**
+
+```python
+@pytest.mark.postgres_integration
+def test_two_boot_rechecks_and_reaches_ready_twice(shared_bootstrap_state, postgres_dsn) -> None:
+    boot1 = run_complete_boot(shared_bootstrap_state, postgres_dsn)
+    boot2 = run_complete_boot(shared_bootstrap_state, postgres_dsn)
+    assert boot1.system_identity_id == boot2.system_identity_id
+    assert boot1.worker_id == boot2.worker_id
+    assert boot1.report_id != boot2.report_id
+    assert boot1.final_state is boot2.final_state is SystemState.READY
+    assert boot2.reused_ready is False
+
+
+@pytest.mark.postgres_integration
+@pytest.mark.parametrize("failure", V01C_FAILURE_MATRIX)
+def test_failure_matrix_never_grants_false_ready(failure, postgres_dsn) -> None:
+    outcome = run_with_injected_failure(failure, postgres_dsn)
+    assert outcome.false_ready is False
+    assert outcome.secrets_exposed is False
+```
+
+The matrix contains database outage, secret resolution failure, wrong schema, UoW commit/rollback failure, revision conflict, lost lease, timeout, output overflow, storage permission/cleanup failure, unconfirmed PostgreSQL rollback, required unavailable/revoked/expired capability, blocking health, event zero/partial/failure policy, stale/mismatched report, crash after PENDING, APPLIED persistence failure, and `runtime.ready` failure.
+
+- [ ] **Step 3: Run RED against a real PostgreSQL instance**
+
+```powershell
+if (-not $env:ORCHESTRATOR_TEST_POSTGRES_DSN) { throw "ORCHESTRATOR_TEST_POSTGRES_DSN is required." }
+.\.venv\Scripts\python.exe -m pytest tests\integration\postgresql tests\integration\test_v01c_two_boot_ready.py tests\integration\test_v01c_failure_injection.py -v -m postgres_integration -p no:cacheprovider
+```
+
+Expected: tests fail only at uncovered integration boundaries; a missing DSN is a hard failure, not a skip.
+
+- [ ] **Step 4: Classify any unexpected integration failure before editing production**
+
+Every production behavior exercised here must already belong to Tasks 1–30. If a new integration test exposes a missing contract, architecture decision, or production behavior absent from those tasks, stop and amend this plan before editing. If it exposes an implementation defect within an already specified task, pause Task 31, return to that owning task with a focused RED test, commit the correction using that task's exact file list, and then restart the Task 31 gate. Do not mix production corrections into the final-gate commit. Do not weaken assertions, add SQLite, auto-migrate at startup, assume Docker, expose secrets, or bypass claims/gate checks.
+
+- [ ] **Step 5: Run the complete final gate**
+
+```powershell
+if (-not $env:ORCHESTRATOR_TEST_POSTGRES_DSN) { throw "ORCHESTRATOR_TEST_POSTGRES_DSN is required." }
+.\.venv\Scripts\python.exe -m pytest -q -m "not postgres_integration" -p no:cacheprovider
+.\.venv\Scripts\python.exe -m pytest tests\integration\postgresql tests\integration\test_v01c_two_boot_ready.py tests\integration\test_v01c_failure_injection.py -q -m postgres_integration -p no:cacheprovider
+.\.venv\Scripts\python.exe scripts\verify_v01c.py
+git diff --check
+git status --short
+```
+
+`scripts/verify_v01c.py` verifies the DSN exists, invokes both pytest gates, checks Alembic exact revision, confirms no sentinel remains, and exits non-zero on any failure. Expected: every command exits zero and status lists only the seven Task 31 files.
+
+- [ ] **Step 6: Review scope and commit the final gate**
+
+```powershell
+git diff --check
+git add tests/integration/postgresql/conftest.py tests/integration/postgresql/test_migrations.py tests/integration/postgresql/test_repositories.py tests/integration/postgresql/test_concurrency.py tests/integration/test_v01c_two_boot_ready.py tests/integration/test_v01c_failure_injection.py scripts/verify_v01c.py
+git diff --cached --check
+if (-not $env:ORCHESTRATOR_TEST_POSTGRES_DSN) { throw "ORCHESTRATOR_TEST_POSTGRES_DSN is required." }
+.\.venv\Scripts\python.exe -m pytest -q -m "not postgres_integration" -p no:cacheprovider
+.\.venv\Scripts\python.exe -m pytest tests\integration\postgresql tests\integration\test_v01c_two_boot_ready.py tests\integration\test_v01c_failure_injection.py -q -m postgres_integration -p no:cacheprovider
+.\.venv\Scripts\python.exe scripts\verify_v01c.py
+git commit -m "test: verify operational readiness and failures"
+```
+
+## Requirement Traceability
+
+| Spec area | Primary plan tasks | Final evidence |
+|---|---|---|
+| C1 Capability Registry | 1–2, 7–14 | Contract, mapper, repository, transition, concurrency, and revocation tests |
+| C2 Qualification Registry | 3, 15 | Profile catalog, versioning, validation, and immutable contract tests |
+| C3 Qualification Engine | 16–23 | Environment, runner, controlled probes, deterministic policy, claims, leases, completion, and freshness tests |
+| C4 Operational Readiness | 4, 24–27 | Policy, eleven fixed checks, optional capability checks, persisted reports, claims, and transient outage tests |
+| C5 READY Gate | 5, 28–30 | FoundationRuntime transition, decision/event/audit behavior, gate state machine, reconciliation, and wiring tests |
+| Cross-component and failure proof | 31 | Real PostgreSQL contracts, Two-Boot READY, failure injection, verification script, and clean-tree gate |
+
+## V0.1-C Completion Gate
+
+After Task 31, verify from `feature/v0.1-c-operational-core`:
+
+```powershell
+if (-not $env:ORCHESTRATOR_TEST_POSTGRES_DSN) { throw "ORCHESTRATOR_TEST_POSTGRES_DSN is required." }
+.\.venv\Scripts\python.exe -m pytest -q -m "not postgres_integration" -p no:cacheprovider
+.\.venv\Scripts\python.exe -m pytest tests\integration\postgresql tests\integration\test_v01c_two_boot_ready.py tests\integration\test_v01c_failure_injection.py -q -m postgres_integration -p no:cacheprovider
+.\.venv\Scripts\python.exe scripts\verify_v01c.py
+git diff --check
+git status --short
+git log --oneline --decorate -35
+```
+
+The milestone closes only when the real PostgreSQL schema and repositories, claims/leases, qualification, freshness, all readiness checks, report persistence, READY gate, reconciliation, Two-Boot READY proof, and failure matrix pass; `git status --short` is empty; `main` remains `031f93b`; V0.1-B remains `70ab5e4`; and no path equates READY with authorization or execution.
