@@ -6,6 +6,12 @@ import pytest
 from pydantic import BaseModel, ValidationError
 
 from orchestrator.contracts.security import ProvenanceEntry
+from orchestrator.operational.contracts.capabilities import (
+    CapabilityAssessment,
+    CapabilityRecord,
+    OperationalCapabilityRequirement,
+    OperationalProfile,
+)
 from orchestrator.operational.contracts.common import (
     EvidenceEntry,
     ProfileReference,
@@ -28,6 +34,10 @@ COMMON_MODELS = (
     ThresholdEntry,
     ProviderConstraint,
     ProfileReference,
+    CapabilityRecord,
+    CapabilityAssessment,
+    OperationalCapabilityRequirement,
+    OperationalProfile,
 )
 
 
