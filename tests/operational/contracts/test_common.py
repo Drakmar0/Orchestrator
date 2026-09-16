@@ -23,6 +23,12 @@ from orchestrator.operational.contracts.common import (
     canonical_evidence,
     require_utc_datetime,
 )
+from orchestrator.operational.contracts.qualification import (
+    ProbeDefinition,
+    ProbeResult,
+    QualificationProfile,
+    QualificationRun,
+)
 
 
 UTC_NOW = datetime(2026, 9, 15, 12, 0, tzinfo=timezone.utc)
@@ -38,6 +44,10 @@ COMMON_MODELS = (
     CapabilityAssessment,
     OperationalCapabilityRequirement,
     OperationalProfile,
+    QualificationRun,
+    QualificationProfile,
+    ProbeDefinition,
+    ProbeResult,
 )
 
 
