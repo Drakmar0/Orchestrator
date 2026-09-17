@@ -9,6 +9,9 @@ description = "Sistema cognitivo de orquestacion de IA independiente de proveedo
 requires-python = ">=3.14,<3.15"
 dependencies = [
     "pydantic==2.13.5",
+    "SQLAlchemy>=2.0,<3.0",
+    "psycopg[binary]>=3.0,<4.0",
+    "alembic>=1.0,<2.0",
 ]
 
 [project.optional-dependencies]
@@ -24,4 +27,5 @@ testpaths = ["tests"]
 addopts = "-ra --import-mode=importlib"
 markers = [
     "windows_integration: read-only Windows discovery smoke gate (Task 13)",
+    "postgres_integration: real PostgreSQL contract gate (requires ORCHESTRATOR_TEST_POSTGRES_DSN, never SQLite)",
 ]

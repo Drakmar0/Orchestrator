@@ -69,6 +69,21 @@ def _environment_config(environ: Mapping[str, str]) -> dict[str, object]:
     return result
 
 
+def _configuration_error_detail(exc: ValidationError) -> str:
+    """Describe invalid configuration with field locations only.
+
+    Pydantic error rendering echoes rejected input values; the loader's
+    message must never carry them.
+    """
+    locations = sorted(
+        {
+            ".".join(str(part) for part in error["loc"]) or "<configuration>"
+            for error in exc.errors()
+        },
+    )
+    return "invalid configuration: " + ", ".join(locations)
+
+
 def load_runtime_config(
     *,
     config_path: Path | None = None,
@@ -84,4 +99,4 @@ def load_runtime_config(
     try:
         return RuntimeConfig.model_validate(merged)
     except ValidationError as exc:
-        raise ConfigurationError("invalid configuration") from exc
+        raise ConfigurationError(_configuration_error_detail(exc)) from exc
