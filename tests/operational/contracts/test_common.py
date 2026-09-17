@@ -29,6 +29,12 @@ from orchestrator.operational.contracts.qualification import (
     QualificationProfile,
     QualificationRun,
 )
+from orchestrator.operational.contracts.readiness import (
+    OperationalReadinessPolicy,
+    OperationalReadinessReport,
+    ReadinessCheck,
+    ReadinessEvaluationRecord,
+)
 
 
 UTC_NOW = datetime(2026, 9, 15, 12, 0, tzinfo=timezone.utc)
@@ -48,6 +54,10 @@ COMMON_MODELS = (
     QualificationProfile,
     ProbeDefinition,
     ProbeResult,
+    ReadinessCheck,
+    OperationalReadinessPolicy,
+    ReadinessEvaluationRecord,
+    OperationalReadinessReport,
 )
 
 
