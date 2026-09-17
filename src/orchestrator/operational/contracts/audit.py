@@ -37,7 +37,11 @@ class OperationalAuditEventType(StrEnum):
     READY_TRANSITION_APPLIED = "ready_transition.applied"
     READY_TRANSITION_FAILED = "ready_transition.failed"
     READY_TRANSITION_ABANDONED = "ready_transition.abandoned"
-    READY_GATE_PUBLICATION_FAILED = "ready_gate.publication_failed"
+    READY_GATE_GRANTED_PUBLICATION_FAILED = "ready_gate.granted.publication_failed"
+    READY_GATE_DENIED_PUBLICATION_FAILED = "ready_gate.denied.publication_failed"
+    READY_TRANSITION_APPLIED_PERSISTENCE_FAILED = (
+        "ready_transition.applied_persistence_failed"
+    )
     RUNTIME_READY_PUBLICATION_FAILED = "runtime.ready.publication_failed"
     CAPABILITY_REVOCATION_CLEARED = "capability.revocation.cleared"
 
@@ -55,7 +59,9 @@ class OperationalAuditCode(StrEnum):
     TRANSITION_ABANDONED_RESTART_RECONCILIATION = (
         "TRANSITION_ABANDONED_RESTART_RECONCILIATION"
     )
-    GATE_EVENT_PUBLICATION_FAILED = "GATE_EVENT_PUBLICATION_FAILED"
+    GATE_GRANTED_EVENT_PUBLICATION_FAILED = "GATE_GRANTED_EVENT_PUBLICATION_FAILED"
+    GATE_DENIED_EVENT_PUBLICATION_FAILED = "GATE_DENIED_EVENT_PUBLICATION_FAILED"
+    TRANSITION_APPLIED_PERSISTENCE_FAILED = "TRANSITION_APPLIED_PERSISTENCE_FAILED"
     RUNTIME_READY_EVENT_PUBLICATION_FAILED = "RUNTIME_READY_EVENT_PUBLICATION_FAILED"
     CAPABILITY_REVOCATION_CLEARED = "CAPABILITY_REVOCATION_CLEARED"
 
@@ -85,8 +91,14 @@ _CODES_BY_EVENT_TYPE = {
     OperationalAuditEventType.READY_TRANSITION_ABANDONED: frozenset(
         {OperationalAuditCode.TRANSITION_ABANDONED_RESTART_RECONCILIATION},
     ),
-    OperationalAuditEventType.READY_GATE_PUBLICATION_FAILED: frozenset(
-        {OperationalAuditCode.GATE_EVENT_PUBLICATION_FAILED},
+    OperationalAuditEventType.READY_GATE_GRANTED_PUBLICATION_FAILED: frozenset(
+        {OperationalAuditCode.GATE_GRANTED_EVENT_PUBLICATION_FAILED},
+    ),
+    OperationalAuditEventType.READY_GATE_DENIED_PUBLICATION_FAILED: frozenset(
+        {OperationalAuditCode.GATE_DENIED_EVENT_PUBLICATION_FAILED},
+    ),
+    OperationalAuditEventType.READY_TRANSITION_APPLIED_PERSISTENCE_FAILED: frozenset(
+        {OperationalAuditCode.TRANSITION_APPLIED_PERSISTENCE_FAILED},
     ),
     OperationalAuditEventType.RUNTIME_READY_PUBLICATION_FAILED: frozenset(
         {OperationalAuditCode.RUNTIME_READY_EVENT_PUBLICATION_FAILED},
@@ -175,19 +187,21 @@ class OperationalAuditRecord(ContractModel):
             return self
         if self.capability_id is not None:
             raise ValueError("gate audit events cannot contain capability_id")
+        if self.report_id is None or self.decision_id is None:
+            raise ValueError("gate audit events require report_id and decision_id")
         if self.event_type is OperationalAuditEventType.READY_GATE_DENIED:
-            if self.report_id is None or self.decision_id is None:
-                raise ValueError("ready_gate.denied requires report_id and decision_id")
             if self.transition_id is not None:
                 raise ValueError("ready_gate.denied cannot contain transition_id")
-        else:
-            if any(
-                identifier is None
-                for identifier in (self.report_id, self.decision_id, self.transition_id)
-            ):
+        elif (
+            self.event_type
+            is OperationalAuditEventType.READY_GATE_DENIED_PUBLICATION_FAILED
+        ):
+            if self.transition_id is not None:
                 raise ValueError(
-                    "gate audit events require report_id, decision_id and transition_id",
+                    "ready_gate.denied.publication_failed cannot contain transition_id",
                 )
+        elif self.transition_id is None:
+            raise ValueError("gate audit events require transition_id")
         if self.evidence_reference is None:
             raise ValueError("gate audit events require evidence_reference")
         return self

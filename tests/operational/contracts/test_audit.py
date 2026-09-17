@@ -30,6 +30,15 @@ FORBIDDEN_FIELD_NAMES = frozenset({
     "stack_trace", "stdout", "stderr", "command", "raw_command", "path", "raw_path",
     "dsn", "secret", "payload", "metadata", "context",
 })
+GRANTED_PUBLICATION_FAILURE = (
+    OperationalAuditEventType.READY_GATE_GRANTED_PUBLICATION_FAILED,
+    OperationalAuditCode.GATE_GRANTED_EVENT_PUBLICATION_FAILED)
+DENIED_PUBLICATION_FAILURE = (
+    OperationalAuditEventType.READY_GATE_DENIED_PUBLICATION_FAILED,
+    OperationalAuditCode.GATE_DENIED_EVENT_PUBLICATION_FAILED)
+APPLIED_PERSISTENCE_FAILURE = (
+    OperationalAuditEventType.READY_TRANSITION_APPLIED_PERSISTENCE_FAILED,
+    OperationalAuditCode.TRANSITION_APPLIED_PERSISTENCE_FAILED)
 GATE_EVENT_MATRIX = (
     (OperationalAuditEventType.READY_GATE_GRANTED, OperationalAuditCode.GATE_GRANTED),
     (OperationalAuditEventType.READY_GATE_DENIED,
@@ -40,10 +49,15 @@ GATE_EVENT_MATRIX = (
      OperationalAuditCode.TRANSITION_FAILED_EVENT_PUBLICATION),
     (OperationalAuditEventType.READY_TRANSITION_ABANDONED,
      OperationalAuditCode.TRANSITION_ABANDONED_RESTART_RECONCILIATION),
-    (OperationalAuditEventType.READY_GATE_PUBLICATION_FAILED,
-     OperationalAuditCode.GATE_EVENT_PUBLICATION_FAILED),
+    GRANTED_PUBLICATION_FAILURE,
+    DENIED_PUBLICATION_FAILURE,
+    APPLIED_PERSISTENCE_FAILURE,
     (OperationalAuditEventType.RUNTIME_READY_PUBLICATION_FAILED,
      OperationalAuditCode.RUNTIME_READY_EVENT_PUBLICATION_FAILED),
+)
+NO_TRANSITION_EVENTS = (
+    OperationalAuditEventType.READY_GATE_DENIED,
+    OperationalAuditEventType.READY_GATE_DENIED_PUBLICATION_FAILED,
 )
 
 
@@ -54,13 +68,13 @@ def audit_record(
     **overrides: object,
 ) -> OperationalAuditRecord:
     revocation = event_type is OperationalAuditEventType.CAPABILITY_REVOCATION_CLEARED
-    denied = event_type is OperationalAuditEventType.READY_GATE_DENIED
+    no_transition = event_type in NO_TRANSITION_EVENTS
     fields: dict[str, object] = dict(
         audit_id=AUDIT_ID, event_type=event_type, code=code, occurred_at=NOW,
         system_identity_id=SYSTEM_ID, worker_id=WORKER_ID,
         report_id=None if revocation else REPORT_ID,
         decision_id=None if revocation else DECISION_ID,
-        transition_id=None if revocation or denied else TRANSITION_ID,
+        transition_id=None if revocation or no_transition else TRANSITION_ID,
         capability_id=CAPABILITY_ID if revocation else None,
         correlation_id=CORRELATION_ID, causation_id=CAUSATION_ID,
         evidence_reference=None if revocation else VALID_DIGEST,
@@ -85,10 +99,15 @@ def test_audit_event_types_match_the_closed_taxonomy() -> None:
         "READY_TRANSITION_APPLIED": "ready_transition.applied",
         "READY_TRANSITION_FAILED": "ready_transition.failed",
         "READY_TRANSITION_ABANDONED": "ready_transition.abandoned",
-        "READY_GATE_PUBLICATION_FAILED": "ready_gate.publication_failed",
+        "READY_GATE_GRANTED_PUBLICATION_FAILED": "ready_gate.granted.publication_failed",
+        "READY_GATE_DENIED_PUBLICATION_FAILED": "ready_gate.denied.publication_failed",
+        "READY_TRANSITION_APPLIED_PERSISTENCE_FAILED":
+            "ready_transition.applied_persistence_failed",
         "RUNTIME_READY_PUBLICATION_FAILED": "runtime.ready.publication_failed",
         "CAPABILITY_REVOCATION_CLEARED": "capability.revocation.cleared",
     }
+    assert len(OperationalAuditEventType) == 10
+    assert "READY_GATE_PUBLICATION_FAILED" not in OperationalAuditEventType.__members__
 
 
 def test_audit_codes_match_the_closed_taxonomy() -> None:
@@ -98,10 +117,14 @@ def test_audit_codes_match_the_closed_taxonomy() -> None:
         "GATE_DENIED_REPORT_WORKER_MISMATCH", "GATE_DENIED_POLICY_VERSION_MISMATCH",
         "GATE_DENIED_REPORT_NOT_READY", "GATE_DENIED_INVALID_RUNTIME_STATE",
         "TRANSITION_APPLIED", "TRANSITION_FAILED_EVENT_PUBLICATION",
-        "TRANSITION_ABANDONED_RESTART_RECONCILIATION", "GATE_EVENT_PUBLICATION_FAILED",
-        "RUNTIME_READY_EVENT_PUBLICATION_FAILED", "CAPABILITY_REVOCATION_CLEARED"))
+        "TRANSITION_ABANDONED_RESTART_RECONCILIATION",
+        "GATE_GRANTED_EVENT_PUBLICATION_FAILED", "GATE_DENIED_EVENT_PUBLICATION_FAILED",
+        "TRANSITION_APPLIED_PERSISTENCE_FAILED", "RUNTIME_READY_EVENT_PUBLICATION_FAILED",
+        "CAPABILITY_REVOCATION_CLEARED"))
+    assert len(OperationalAuditCode) == 15
     for code in OperationalAuditCode:
         assert code.value == code.name
+    assert "GATE_EVENT_PUBLICATION_FAILED" not in OperationalAuditCode.__members__
 
 
 def test_audit_record_fields_and_order_are_exact_and_contain_no_boot_id() -> None:
@@ -239,7 +262,7 @@ def test_gate_event_matrix_requires_its_identifiers(
 
     assert (record.report_id, record.decision_id) == (REPORT_ID, DECISION_ID)
     assert record.capability_id is None
-    if event_type is OperationalAuditEventType.READY_GATE_DENIED:
+    if event_type in NO_TRANSITION_EVENTS:
         assert record.transition_id is None
     else:
         assert record.transition_id == TRANSITION_ID
@@ -253,7 +276,8 @@ def test_gate_event_matrix_requires_its_identifiers(
 
 def test_denied_matrix_requires_report_and_decision_without_transition() -> None:
     denial_codes = tuple(code for code in OperationalAuditCode
-        if code.name.startswith("GATE_DENIED_"))
+        if code.name.startswith("GATE_DENIED_")
+        and code is not OperationalAuditCode.GATE_DENIED_EVENT_PUBLICATION_FAILED)
     assert len(denial_codes) == 6
 
     for code in denial_codes:
@@ -270,7 +294,7 @@ def test_denied_matrix_requires_report_and_decision_without_transition() -> None
 
 def test_durable_transition_events_require_transition_id() -> None:
     for event_type, code in GATE_EVENT_MATRIX:
-        if event_type is OperationalAuditEventType.READY_GATE_DENIED:
+        if event_type in NO_TRANSITION_EVENTS:
             continue
         with pytest.raises(ValidationError, match="transition_id"):
             audit_record(event_type=event_type, code=code, transition_id=None)
@@ -306,7 +330,7 @@ def test_event_type_and_code_must_match_the_closed_matrix() -> None:
             code=OperationalAuditCode.TRANSITION_FAILED_EVENT_PUBLICATION)
     with pytest.raises(ValidationError, match="code"):
         audit_record(event_type=OperationalAuditEventType.RUNTIME_READY_PUBLICATION_FAILED,
-            code=OperationalAuditCode.GATE_EVENT_PUBLICATION_FAILED)
+            code=OperationalAuditCode.GATE_GRANTED)
     with pytest.raises(ValidationError, match="code"):
         audit_record(event_type=OperationalAuditEventType.CAPABILITY_REVOCATION_CLEARED,
             code=OperationalAuditCode.GATE_GRANTED)
@@ -325,15 +349,89 @@ def test_exact_enum_values_are_accepted_without_free_form_strings() -> None:
 
 
 def test_publication_incidents_carry_no_fault_description_surface() -> None:
-    gate_incident = audit_record(
-        event_type=OperationalAuditEventType.READY_GATE_PUBLICATION_FAILED,
-        code=OperationalAuditCode.GATE_EVENT_PUBLICATION_FAILED)
+    granted_incident = audit_record(event_type=GRANTED_PUBLICATION_FAILURE[0],
+        code=GRANTED_PUBLICATION_FAILURE[1])
+    denied_incident = audit_record(event_type=DENIED_PUBLICATION_FAILURE[0],
+        code=DENIED_PUBLICATION_FAILURE[1])
+    persistence_incident = audit_record(event_type=APPLIED_PERSISTENCE_FAILURE[0],
+        code=APPLIED_PERSISTENCE_FAILURE[1], causation_id=TRANSITION_ID)
     ready_incident = audit_record(
         event_type=OperationalAuditEventType.RUNTIME_READY_PUBLICATION_FAILED,
         code=OperationalAuditCode.RUNTIME_READY_EVENT_PUBLICATION_FAILED)
 
-    assert gate_incident.transition_id == TRANSITION_ID
+    assert granted_incident.transition_id == TRANSITION_ID
+    assert denied_incident.transition_id is None
+    assert persistence_incident.transition_id == TRANSITION_ID
     assert ready_incident.transition_id == TRANSITION_ID
-    for incident in (gate_incident, ready_incident):
+    for incident in (granted_incident, denied_incident, persistence_incident,
+                     ready_incident):
         assert set(incident.model_dump()).isdisjoint(FORBIDDEN_FIELD_NAMES)
         assert set(incident.model_dump()).issubset(OperationalAuditRecord.model_fields)
+
+
+def test_granted_publication_failure_requires_transition_and_exact_code() -> None:
+    event_type, code = GRANTED_PUBLICATION_FAILURE
+    record = audit_record(event_type=event_type, code=code)
+
+    assert record.event_type is event_type
+    assert record.code is code
+    assert (record.report_id, record.decision_id, record.transition_id) == (
+        REPORT_ID, DECISION_ID, TRANSITION_ID)
+    assert record.capability_id is None
+    assert record.evidence_reference == VALID_DIGEST
+
+    with pytest.raises(ValidationError, match="transition_id"):
+        audit_record(event_type=event_type, code=code, transition_id=None)
+    with pytest.raises(ValidationError, match="capability_id"):
+        audit_record(event_type=event_type, code=code, capability_id=CAPABILITY_ID)
+
+
+def test_denied_publication_failure_forbids_transition_and_exact_code() -> None:
+    event_type, code = DENIED_PUBLICATION_FAILURE
+    record = audit_record(event_type=event_type, code=code)
+
+    assert record.event_type is event_type
+    assert record.code is code
+    assert (record.report_id, record.decision_id) == (REPORT_ID, DECISION_ID)
+    assert record.transition_id is None
+    assert record.capability_id is None
+    assert record.evidence_reference == VALID_DIGEST
+
+    with pytest.raises(ValidationError, match="transition_id"):
+        audit_record(event_type=event_type, code=code, transition_id=TRANSITION_ID)
+    with pytest.raises(ValidationError, match="capability_id"):
+        audit_record(event_type=event_type, code=code, capability_id=CAPABILITY_ID)
+
+
+def test_applied_persistence_failure_requires_transition_and_exact_code() -> None:
+    event_type, code = APPLIED_PERSISTENCE_FAILURE
+    record = audit_record(event_type=event_type, code=code,
+        causation_id=TRANSITION_ID)
+
+    assert record.event_type is event_type
+    assert record.code is code
+    assert (record.report_id, record.decision_id, record.transition_id) == (
+        REPORT_ID, DECISION_ID, TRANSITION_ID)
+    assert record.capability_id is None
+    assert record.evidence_reference == VALID_DIGEST
+    assert record.causation_id == TRANSITION_ID
+
+    with pytest.raises(ValidationError, match="transition_id"):
+        audit_record(event_type=event_type, code=code, transition_id=None)
+    with pytest.raises(ValidationError, match="capability_id"):
+        audit_record(event_type=event_type, code=code, capability_id=CAPABILITY_ID)
+
+
+@pytest.mark.parametrize("event_type,code", (
+    GRANTED_PUBLICATION_FAILURE, DENIED_PUBLICATION_FAILURE,
+    APPLIED_PERSISTENCE_FAILURE,
+))
+def test_new_incident_events_accept_only_their_canonical_code(
+    event_type: OperationalAuditEventType,
+    code: OperationalAuditCode,
+) -> None:
+    for other in OperationalAuditCode:
+        if other is code:
+            continue
+        with pytest.raises(ValidationError, match="code"):
+            audit_record(event_type=event_type, code=other)
