@@ -405,11 +405,11 @@ def test_transition_record_only_represents_initializing_to_ready() -> None:
 
 Test `PENDING`/`APPLIED`/`FAILED`/`ABANDONED` shapes, revision, `created_at`/`updated_at` ordering, denial reason ordering and duplicates, evidence reference digest, `COMMON_MODELS` guards, the exact C6 audit taxonomy, and audit payload sanitization:
 
-- exact `OperationalAuditEventType` values and exact `OperationalAuditCode` values;
+- the exact ten canonical `OperationalAuditEventType` values and the exact fifteen canonical `OperationalAuditCode` values, with no alias and no generic publication-failure member (`READY_GATE_PUBLICATION_FAILED` and `GATE_EVENT_PUBLICATION_FAILED` are asserted absent);
 - exact `OperationalAuditRecord` field set and order, UTC `occurred_at`, naive rejection, non-empty canonical deduplicated provenance, mandatory `correlation_id`/`causation_id`, and the `causation_id == correlation_id` root case;
 - `evidence_reference` accepted only as `sha256:<64 lowercase hex>` and `None` where C6 allows it, rejecting uppercase, wrong length, paths, and URLs;
 - `capability_id` accepted only as a normalized provider-neutral ID bounded to 128 characters, rejecting empty, uppercase, malformed dot structure, and path-like values;
-- the full event/code matrix, every permitted `READY_GATE_DENIED` denial code, mismatched event/code rejection, forbidden unrelated IDs per event type, extra-field rejection, mutation rejection, and nested provenance immutability;
+- the full closed event/code matrix, every permitted `READY_GATE_DENIED` denial code, mismatched event/code rejection, forbidden unrelated IDs per event type (`transition_id` required by `READY_GATE_GRANTED`, `READY_GATE_GRANTED_PUBLICATION_FAILED`, `READY_TRANSITION_APPLIED_PERSISTENCE_FAILED` and `RUNTIME_READY_PUBLICATION_FAILED`; `transition_id` forbidden by `READY_GATE_DENIED` and `READY_GATE_DENIED_PUBLICATION_FAILED`; `capability_id` forbidden by every gate event), extra-field rejection, mutation rejection, and nested provenance immutability;
 - absence of `Any`/`object`/`dict`/`list`/`set` in the public model graph and absence of diagnostic or payload field names.
 
 - [ ] **Step 2: Run RED**
@@ -435,6 +435,8 @@ class ReadyTransitionStatus(StrEnum):
 ```
 
 Use the exact fields, enum values, and reason ordering from the spec (`C5 — READY Gate` and `C6 — Operational Audit`). `ReadyTransitionFailureCode` is the transition-row failure code and is never the audit `code`. `OperationalAuditRecord` stores only the fourteen C6 fields: IDs, typed event type and code, timestamps, correlation/causation IDs, optional capability ID and evidence reference, and immutable provenance; it stores no exception text, arbitrary mapping, path, command, or EventBus payload. Enforce the C6 invariants per event type, keep the taxonomy closed, and add no fields, enums, or free-form strings. Task 5 defines contracts only: no repository, event, service, persistence, or wiring code.
+
+The canonical taxonomy is the corrected C6 one: exactly ten event types and fifteen codes, where `READY_GATE_GRANTED_PUBLICATION_FAILED`, `READY_GATE_DENIED_PUBLICATION_FAILED`, and `READY_TRANSITION_APPLIED_PERSISTENCE_FAILED` replace the removed generic `READY_GATE_PUBLICATION_FAILED`, and `GATE_GRANTED_EVENT_PUBLICATION_FAILED`, `GATE_DENIED_EVENT_PUBLICATION_FAILED`, and `TRANSITION_APPLIED_PERSISTENCE_FAILED` replace the removed generic `GATE_EVENT_PUBLICATION_FAILED`. No alias and no generic publication-failure member is retained: the GRANTED and DENIED publication failures are distinct facts, and the DENIED one never carries a `transition_id`.
 
 Also extend `COMMON_MODELS` in `tests/operational/contracts/test_common.py` with `ReadyGateDecision`, `ReadyTransitionRecord`, and `OperationalAuditRecord` so the shared structural, deep-immutability, and forbidden-annotation guards cover them. Task 5 validates record shape only: the `PENDING -> APPLIED | FAILED | ABANDONED` transition table and terminal immutability are enforced by the versioned repository and gate tasks (12–13, 29–30), exactly as `ReadinessEvaluationRecord` shape is separated from Task 27 lifecycle enforcement.
 
@@ -932,6 +934,8 @@ class SqlAlchemyOperationalUnitOfWork:
 ```
 
 Translate SQLAlchemy/driver errors once at the adapter boundary. Do not catch typed domain errors and rewrite them as generic failures.
+
+The audit repository persists exactly the closed C6 taxonomy through the Task 9 mappers: it maps the ten `OperationalAuditEventType` values and the fifteen `OperationalAuditCode` values verbatim and introduces no additional event type, alias, generic publication-failure member, or nullable-ID relaxation.
 
 The audit repository is append-only: it exposes append, get, and typed query/list only, and never update, delete, replace, or upsert. A retry with the same `audit_id` and identical canonical content may be idempotent; divergent content with the same ID is rejected.
 
@@ -2114,7 +2118,7 @@ def test_grant_orders_persistence_event_transition_application_and_ready_event()
     )
 ```
 
-Test every denial code and canonical order, stale report boundary, identity/Worker/profile/policy mismatch, unpersisted report rejection before grant, zero subscribers, partial delivery, decision persistence failure, failed transition, APPLIED persistence failure, and `runtime.ready` failure without rollback.
+Test every denial code and canonical order, stale report boundary, identity/Worker/profile/policy mismatch, unpersisted report rejection before grant, zero subscribers, partial delivery, decision persistence failure, failed transition, both publication-incident flows (GRANTED: `ready_gate.granted.publication_failed`/`GATE_GRANTED_EVENT_PUBLICATION_FAILED` with a required `transition_id`; DENIED: `ready_gate.denied.publication_failed`/`GATE_DENIED_EVENT_PUBLICATION_FAILED` with `transition_id=None` and the durable `DENIED` decision neither changed nor invalidated), APPLIED persistence failure (`ready_transition.applied_persistence_failed`/`TRANSITION_APPLIED_PERSISTENCE_FAILED` with `READY` intact, no rollback, and the row possibly left `PENDING`, never falsely `FAILED`), and `runtime.ready` publication failure (`runtime.ready.publication_failed`/`RUNTIME_READY_EVENT_PUBLICATION_FAILED` with the row already durably `APPLIED`) without rollback.
 
 - [ ] **Step 2: Run RED**
 
@@ -2143,7 +2147,7 @@ def evaluate(self, report: OperationalReadinessReport, context: ReadyGateContext
 
 Event payloads use `primary_reason_code` and `reason_code_count`; they include no evidence or secrets. Publication failure before READY marks transition failed. Failure after APPLIED never rolls READY back.
 
-The gate appends the matching C6 audit records for its own outcomes: `ready_gate.granted`/`GATE_GRANTED`, `ready_gate.denied`/the matching `GATE_DENIED_*` code, `ready_transition.applied`/`TRANSITION_APPLIED`, and `ready_transition.failed`/`TRANSITION_FAILED_EVENT_PUBLICATION`. The two publication incident classes are `READY_GATE_PUBLICATION_FAILED`/`GATE_EVENT_PUBLICATION_FAILED` (durable `GRANTED` decision, `PENDING` transition exists, `ready_gate.granted` cannot be published, `READY` not applied) and `RUNTIME_READY_PUBLICATION_FAILED`/`RUNTIME_READY_EVENT_PUBLICATION_FAILED` (`READY` already applied, record `APPLIED`, `runtime.ready` cannot be published, no rollback and no `FAILED` transition). Incident records carry IDs, codes, and evidence references only: never exception text, stack traces, paths, DSNs, or raw EventBus failure payloads. A failure that no C6 `event_type`/`code` can express stops the task for an architectural decision instead of inventing a code.
+The gate appends the matching C6 audit records for its own outcomes: `ready_gate.granted`/`GATE_GRANTED`, `ready_gate.denied`/the matching `GATE_DENIED_*` code, `ready_transition.applied`/`TRANSITION_APPLIED`, and `ready_transition.failed`/`TRANSITION_FAILED_EVENT_PUBLICATION`. The publication-failure incidents are distinct and never substituted for each other: `READY_GATE_GRANTED_PUBLICATION_FAILED`/`GATE_GRANTED_EVENT_PUBLICATION_FAILED` (durable `GRANTED` decision, `PENDING` transition exists, the GRANTED flow cannot publish its decision event, `READY` not applied, `transition_id` required, `causation_id` = the attempted `ready_gate.granted` event) and `READY_GATE_DENIED_PUBLICATION_FAILED`/`GATE_DENIED_EVENT_PUBLICATION_FAILED` (durable `DENIED` decision, no transition row exists, `ready_gate.denied` cannot be published, `transition_id=None`, `causation_id` = the attempted `ready_gate.denied` event, and the `DENIED` decision is neither changed nor invalidated). `RUNTIME_READY_PUBLICATION_FAILED`/`RUNTIME_READY_EVENT_PUBLICATION_FAILED` is reserved for `READY` already applied with the record already durably `APPLIED`, where only `runtime.ready` cannot be published (no rollback, no `FAILED`, no return to `PENDING`). `READY_TRANSITION_APPLIED_PERSISTENCE_FAILED`/`TRANSITION_APPLIED_PERSISTENCE_FAILED` describes a successful `transition_to(READY)` whose durable `PENDING -> APPLIED` update failed: `READY` stays intact, `causation_id` is the `transition_id`, and the row may remain `PENDING` without being falsely marked `FAILED`. Incident records carry IDs, codes, and evidence references only: never exception text, stack traces, paths, DSNs, or raw EventBus failure payloads. A failure that no C6 `event_type`/`code` can express stops the task for an architectural decision instead of inventing a code.
 
 - [ ] **Step 4: Run GREEN and runtime/event regressions**
 
@@ -2222,7 +2226,7 @@ def evaluate(self, snapshot: LocalRuntimeSnapshot) -> OperationalReadinessReport
 
 Wire operational services after successful LocalRuntime bootstrap. Keep FoundationRuntime as sole state owner and preserve JSON identity/Worker repositories.
 
-Reconciliation appends `ready_transition.abandoned`/`TRANSITION_ABANDONED_RESTART_RECONCILIATION` for each previous-boot `PENDING` record it abandons. The audit record never applies `READY`, never reuses a previous report, and never replaces `ReadyTransitionRecord`, which remains authoritative for the row status.
+Reconciliation appends `ready_transition.abandoned`/`TRANSITION_ABANDONED_RESTART_RECONCILIATION` for each previous-boot `PENDING` record it abandons. The audit record never applies `READY`, never reuses a previous report, and never replaces `ReadyTransitionRecord`, which remains authoritative for the row status. A `PENDING` row left by an APPLIED persistence failure is reconciled exactly like any other previous-boot `PENDING`: the new boot starts operationally from `INITIALIZING`, runs readiness again, and never inherits a historical `READY`. A `RUNTIME_READY_PUBLICATION_FAILED` incident leaves no `PENDING` row to reconcile, because its record is already durably `APPLIED`; the reconciler must never create, re-apply, or roll back such a row, and it never marks a row `FAILED` merely because an APPLIED update could not be confirmed.
 
 - [ ] **Step 4: Run GREEN and all non-PostgreSQL regressions**
 

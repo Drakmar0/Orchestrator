@@ -832,7 +832,7 @@ El orden exacto es:
 5. publicar `ready_gate.denied`;
 6. mantener `INITIALIZING`.
 
-El gate no decide `DEGRADED`, `LOCKED` ni `FAILED`. Un fallo de persistencia impide publicar eventos y se propaga. Ante un fallo de publicación se intenta exactamente una nueva UoW para registrar el incidente y luego se propaga `ReadyGateEventPublicationError`, que conserva `decision_id`, el reporte parcial de entrega y `incident_persisted: bool`; no contiene el texto de la excepción original. Si la UoW del incidente también falla, no hay otro retry y el estado no cambia.
+El gate no decide `DEGRADED`, `LOCKED` ni `FAILED`. Un fallo de persistencia impide publicar eventos y se propaga. Ante un fallo de publicación se intenta exactamente una nueva UoW para registrar el incidente de flujo DENIED `event_type=ready_gate.denied.publication_failed` con `code=GATE_DENIED_EVENT_PUBLICATION_FAILED`, `transition_id` obligatoriamente en `None` y `causation_id` igual al `event_id` del intento de publicación fallido (C6), y luego se propaga `ReadyGateEventPublicationError`, que conserva `decision_id`, el reporte parcial de entrega y `incident_persisted: bool`; no contiene el texto de la excepción original. El incidente no cambia ni invalida la `ReadyGateDecision(DENIED)` durable y no crea ni referencia ningún `ReadyTransitionRecord`: en el flujo DENIED no existe transition row que reconciliar. Si la UoW del incidente también falla, no hay otro retry y el estado no cambia.
 
 ### Flujo GRANTED
 
@@ -847,9 +847,15 @@ El orden exacto es:
 7. en una UoW actualizar el transition record a `APPLIED`;
 8. publicar `runtime.ready`.
 
-Si `ready_gate.evaluated` o `ready_gate.granted` falla, no se solicita `READY`; el transition record cambia a `FAILED/GRANTED_EVENT_PUBLICATION_FAILED`, el runtime permanece `INITIALIZING` y se persiste un incidente con `event_type=ready_gate.publication_failed` y `code=GATE_EVENT_PUBLICATION_FAILED` (C6). Si la transición falla, el record cambia a `FAILED/STATE_TRANSITION_FAILED` y se propaga.
+Si falla la publicación de un evento del flujo GRANTED antes de solicitar `READY` (el caso canónico es `ready_gate.granted`; también `ready_gate.evaluated` cuando ese intento es el que falla), no se solicita `READY`; el transition record cambia a `FAILED/GRANTED_EVENT_PUBLICATION_FAILED`, el runtime permanece `INITIALIZING` y se persiste un incidente de flujo GRANTED con `event_type=ready_gate.granted.publication_failed` y `code=GATE_GRANTED_EVENT_PUBLICATION_FAILED` (C6), con `transition_id` obligatorio y `causation_id` igual al `event_id` del intento de publicación fallido. Si la transición falla, el record cambia a `FAILED/STATE_TRANSITION_FAILED` y se propaga.
 
-Una vez aplicado `READY`, no se revierte por un fallo posterior. Si actualizar `APPLIED` falla, el estado permanece `READY`, se intenta persistir un incidente y el error se propaga; el record `PENDING` será reconciliado en el siguiente boot. Si `runtime.ready` falla, el estado continúa `READY`, el record continúa `APPLIED` y se registra el incidente sin transicionar a `FAILED`, con `event_type=runtime.ready.publication_failed` y `code=RUNTIME_READY_EVENT_PUBLICATION_FAILED` (C6). Ningún audit record revierte `READY`: la auditoría registra hechos, no estados.
+Una vez aplicado `READY`, no se revierte por un fallo posterior.
+
+Si la persistencia durable del paso `PENDING -> APPLIED` falla, `transition_to(READY)` ya tuvo éxito y el runtime permanece `READY`: no se revierte, no se solicita otra transición y no se marca el record como `FAILED` sólo porque la persistencia de `APPLIED` no se confirmó. La fila durable puede permanecer `PENDING` sin failure code, y se intenta persistir el incidente `event_type=ready_transition.applied_persistence_failed` con `code=TRANSITION_APPLIED_PERSISTENCE_FAILED` (C6) antes de propagar el error. Ese `PENDING` es exactamente el que reconcilia el siguiente boot.
+
+Si `runtime.ready` falla, el estado continúa `READY`, el record ya está durablemente `APPLIED` y se registra el incidente sin transicionar a `FAILED` ni volver a `PENDING`, con `event_type=runtime.ready.publication_failed` y `code=RUNTIME_READY_EVENT_PUBLICATION_FAILED` (C6). `READY_TRANSITION_APPLIED_PERSISTENCE_FAILED` y `RUNTIME_READY_PUBLICATION_FAILED` nunca se sustituyen entre sí: el primero describe una durabilidad `APPLIED` fallida con el record posiblemente `PENDING`; el segundo describe un record ya durablemente `APPLIED` y sólo la publicación de `runtime.ready` fallida.
+
+Ningún audit record revierte `READY`: la auditoría registra hechos, no estados.
 
 ### Reconciliación
 
@@ -911,12 +917,14 @@ class OperationalAuditEventType(StrEnum):
     READY_TRANSITION_APPLIED = "ready_transition.applied"
     READY_TRANSITION_FAILED = "ready_transition.failed"
     READY_TRANSITION_ABANDONED = "ready_transition.abandoned"
-    READY_GATE_PUBLICATION_FAILED = "ready_gate.publication_failed"
+    READY_GATE_GRANTED_PUBLICATION_FAILED = "ready_gate.granted.publication_failed"
+    READY_GATE_DENIED_PUBLICATION_FAILED = "ready_gate.denied.publication_failed"
+    READY_TRANSITION_APPLIED_PERSISTENCE_FAILED = "ready_transition.applied_persistence_failed"
     RUNTIME_READY_PUBLICATION_FAILED = "runtime.ready.publication_failed"
     CAPABILITY_REVOCATION_CLEARED = "capability.revocation.cleared"
 ```
 
-No existe `str` libre: `event_type` sólo acepta estos ocho valores y el contrato rechaza cualquier otro.
+No existe `str` libre: `event_type` sólo acepta exactamente estos diez valores canónicos y el contrato rechaza cualquier otro. No existe un event type genérico de publicación fallida: el fallo de publicación del flujo `GRANTED` y el del flujo `DENIED` son hechos distintos y se expresan con eventos distintos. No se retienen aliases de los valores anteriores.
 
 ### OperationalAuditCode
 
@@ -932,12 +940,14 @@ class OperationalAuditCode(StrEnum):
     TRANSITION_APPLIED = "TRANSITION_APPLIED"
     TRANSITION_FAILED_EVENT_PUBLICATION = "TRANSITION_FAILED_EVENT_PUBLICATION"
     TRANSITION_ABANDONED_RESTART_RECONCILIATION = "TRANSITION_ABANDONED_RESTART_RECONCILIATION"
-    GATE_EVENT_PUBLICATION_FAILED = "GATE_EVENT_PUBLICATION_FAILED"
+    GATE_GRANTED_EVENT_PUBLICATION_FAILED = "GATE_GRANTED_EVENT_PUBLICATION_FAILED"
+    GATE_DENIED_EVENT_PUBLICATION_FAILED = "GATE_DENIED_EVENT_PUBLICATION_FAILED"
+    TRANSITION_APPLIED_PERSISTENCE_FAILED = "TRANSITION_APPLIED_PERSISTENCE_FAILED"
     RUNTIME_READY_EVENT_PUBLICATION_FAILED = "RUNTIME_READY_EVENT_PUBLICATION_FAILED"
     CAPABILITY_REVOCATION_CLEARED = "CAPABILITY_REVOCATION_CLEARED"
 ```
 
-`OperationalAuditCode` es el tipo del campo `code`. `GateDenialCode` y `ReadyTransitionFailureCode` describen la decisión del gate y la fila de transición; son conceptos distintos y nunca se usan como el tipo del audit code. En particular, `GRANTED_EVENT_PUBLICATION_FAILED` es el failure code de la fila de transición y `TRANSITION_FAILED_EVENT_PUBLICATION` es el audit code del hecho auditado.
+`OperationalAuditCode` es el tipo del campo `code` y contiene exactamente estos quince valores canónicos, sin aliases y sin un code genérico de fallo de publicación. `GateDenialCode` y `ReadyTransitionFailureCode` describen la decisión del gate y la fila de transición; son conceptos distintos y nunca se usan como el tipo del audit code. En particular, `GRANTED_EVENT_PUBLICATION_FAILED` es el failure code de la fila de transición y `TRANSITION_FAILED_EVENT_PUBLICATION` es el audit code del hecho auditado; del mismo modo `GRANTED_EVENT_PUBLICATION_FAILED` (failure code de fila) nunca se confunde con `GATE_GRANTED_EVENT_PUBLICATION_FAILED` (audit code del incidente).
 
 `GATE_DENIED_INVALID_RUNTIME_STATE` existe en la taxonomía como registro externo del misuse de API descrito en C5; el método público del gate sigue lanzando `RuntimeError` sin consumir IDs ni reloj, sin crear decisión, transition record ni audit record.
 
@@ -970,18 +980,28 @@ Longitud total exacta: 71 caracteres. No es URL, no es ruta, no es payload y no 
 | `READY_TRANSITION_APPLIED` | `TRANSITION_APPLIED` | `report_id`, `decision_id`, `transition_id` | `capability_id` | requerido |
 | `READY_TRANSITION_FAILED` | `TRANSITION_FAILED_EVENT_PUBLICATION` | `report_id`, `decision_id`, `transition_id` | `capability_id` | requerido |
 | `READY_TRANSITION_ABANDONED` | `TRANSITION_ABANDONED_RESTART_RECONCILIATION` | `report_id`, `decision_id`, `transition_id` | `capability_id` | requerido |
-| `READY_GATE_PUBLICATION_FAILED` | `GATE_EVENT_PUBLICATION_FAILED` | `report_id`, `decision_id`, `transition_id` | `capability_id` | requerido |
+| `READY_GATE_GRANTED_PUBLICATION_FAILED` | `GATE_GRANTED_EVENT_PUBLICATION_FAILED` | `report_id`, `decision_id`, `transition_id` | `capability_id` | requerido |
+| `READY_GATE_DENIED_PUBLICATION_FAILED` | `GATE_DENIED_EVENT_PUBLICATION_FAILED` | `report_id`, `decision_id` | `transition_id`, `capability_id` | requerido |
+| `READY_TRANSITION_APPLIED_PERSISTENCE_FAILED` | `TRANSITION_APPLIED_PERSISTENCE_FAILED` | `report_id`, `decision_id`, `transition_id` | `capability_id` | requerido |
 | `RUNTIME_READY_PUBLICATION_FAILED` | `RUNTIME_READY_EVENT_PUBLICATION_FAILED` | `report_id`, `decision_id`, `transition_id` | `capability_id` | requerido |
 | `CAPABILITY_REVOCATION_CLEARED` | `CAPABILITY_REVOCATION_CLEARED` | `capability_id` | `report_id`, `decision_id`, `transition_id` | opcional |
 
 `READY_GATE_DENIED` admite exactamente estos codes: `GATE_DENIED_REPORT_EXPIRED`, `GATE_DENIED_REPORT_IDENTITY_MISMATCH`, `GATE_DENIED_REPORT_WORKER_MISMATCH`, `GATE_DENIED_POLICY_VERSION_MISMATCH`, `GATE_DENIED_REPORT_NOT_READY` y `GATE_DENIED_INVALID_RUNTIME_STATE`. El code corresponde exactamente al denial code de la `ReadyGateDecision` (`GATE_DENIED_REPORT_EXPIRED` ↔ `REPORT_EXPIRED`, `GATE_DENIED_REPORT_IDENTITY_MISMATCH` ↔ `REPORT_IDENTITY_MISMATCH`, `GATE_DENIED_REPORT_WORKER_MISMATCH` ↔ `REPORT_WORKER_MISMATCH`, `GATE_DENIED_POLICY_VERSION_MISMATCH` ↔ `POLICY_VERSION_MISMATCH`, `GATE_DENIED_REPORT_NOT_READY` ↔ `REPORT_NOT_READY`, `GATE_DENIED_INVALID_RUNTIME_STATE` ↔ `INVALID_RUNTIME_STATE`). La decisión conserva su orden canónico de reason codes y cada audit record registra exactamente un code.
 
-Semántica de los dos incidentes de publicación:
+Semántica de los cuatro incidentes y sus reglas causales exactas:
 
-- `READY_GATE_PUBLICATION_FAILED`: la decisión `GRANTED` es durable, existe un transition record `PENDING`, falla la publicación de `ready_gate.granted` y `READY` no se aplica;
-- `RUNTIME_READY_PUBLICATION_FAILED`: `READY` ya está aplicado, el `ReadyTransitionRecord` está `APPLIED` y falla la publicación de `runtime.ready`. Este audit record nunca revierte `READY` ni cambia el record a `FAILED`.
+- `READY_GATE_GRANTED_PUBLICATION_FAILED` / `GATE_GRANTED_EVENT_PUBLICATION_FAILED`: la `ReadyGateDecision(GRANTED)` es durable, existe un `ReadyTransitionRecord(PENDING)` y falla la publicación de `ready_gate.granted`; `READY` no se aplica. `report_id`, `decision_id` y `transition_id` son obligatorios, `capability_id` es `None` y `evidence_reference` es obligatorio. `correlation_id` es la correlación actual del bootstrap/operación y `causation_id` es el `event_id` del intento de evento `ready_gate.granted`.
+- `READY_GATE_DENIED_PUBLICATION_FAILED` / `GATE_DENIED_EVENT_PUBLICATION_FAILED`: la `ReadyGateDecision(DENIED)` es durable, no existe ningún `ReadyTransitionRecord` y falla la publicación de `ready_gate.denied`. `report_id` y `decision_id` son obligatorios, `transition_id` es obligatoriamente `None`, `capability_id` es `None` y `evidence_reference` es obligatorio. `correlation_id` es la correlación actual del bootstrap/operación y `causation_id` es el `event_id` del intento de evento `ready_gate.denied`. Este audit record no cambia ni invalida la decisión `DENIED`.
+- `READY_TRANSITION_APPLIED_PERSISTENCE_FAILED` / `TRANSITION_APPLIED_PERSISTENCE_FAILED`: `FoundationRuntime.transition_to(READY)` ya tuvo éxito y falla la actualización durable `PENDING -> APPLIED` del `ReadyTransitionRecord`. El runtime permanece `READY` y no se revierte; la fila durable puede permanecer `PENDING` y no se marca `FAILED` falsamente sólo porque la persistencia de `APPLIED` no se confirmó. `report_id`, `decision_id` y `transition_id` son obligatorios, `capability_id` es `None` y `evidence_reference` es obligatorio. `correlation_id` es la correlación de la operación `READY` actual y `causation_id` es el `transition_id`.
+- `RUNTIME_READY_PUBLICATION_FAILED` / `RUNTIME_READY_EVENT_PUBLICATION_FAILED`: `READY` ya está aplicado, el `ReadyTransitionRecord` ya está durablemente `APPLIED` y sólo falla la publicación de `runtime.ready`. Este audit record nunca revierte `READY`, nunca devuelve el record a `PENDING` y nunca lo cambia a `FAILED`. `report_id`, `decision_id` y `transition_id` son obligatorios, `capability_id` es `None` y `evidence_reference` es obligatorio. `correlation_id` es la correlación de la operación `READY` actual y `causation_id` es el `event_id` del intento de evento `runtime.ready`.
 
-La taxonomía es cerrada. Un incidente operacional que no pueda expresarse con estos event types y codes no se registra con un code libre ni con un payload textual: requiere decisión arquitectónica previa. La matriz anterior es completa para Task 5 y no admite valores adicionales.
+`READY_TRANSITION_APPLIED_PERSISTENCE_FAILED` y `RUNTIME_READY_PUBLICATION_FAILED` son hechos distintos y nunca se sustituyen entre sí: el primero implica durabilidad `APPLIED` no confirmada y una fila que puede seguir `PENDING`; el segundo implica una fila ya durablemente `APPLIED`.
+
+Reconciliación del siguiente boot: un `PENDING` stale de un boot anterior nunca se re-aplica automáticamente, y el nuevo boot comienza operacionalmente desde `INITIALIZING` ejecutando readiness de nuevo. El `ReadyTransitionReconciler` marca la fila según la semántica aprobada `PENDING -> ABANDONED` con `ready_transition.abandoned` / `TRANSITION_ABANDONED_RESTART_RECONCILIATION`. Un `READY` histórico no concede `READY` al nuevo boot.
+
+La evidencia de todo incidente usa exclusivamente `sha256:<64 hexadecimales en minúscula>` y referencia evidencia canónica sanitizada. Ningún audit record contiene texto de excepción, nombre de clase de excepción, traceback, SQL, stdout, stderr, el fallo crudo del EventBus, DSN, credencial, secreto, ruta, comando, payload arbitrario ni mapping.
+
+La taxonomía es cerrada y la matriz evento → code es completa: cada event type admite exactamente el code indicado (y, en `READY_GATE_DENIED`, uno de los seis `GATE_DENIED_*`), de modo que cualquier otro emparejamiento es un contrato inválido. Los diez event types y los quince codes listados son exhaustivos: un incidente operacional que no pueda expresarse con ellos no se registra con un code libre ni con un payload textual, y requiere decisión arquitectónica previa. La matriz anterior es completa para Task 5 y no admite valores adicionales.
 
 ### Sanitización
 
@@ -996,7 +1016,7 @@ Nunca se guardan texto de excepción, nombre de clase de excepción, traceback, 
 ### Consumidores en V0.1-C
 
 - Task 14: `clear_revocation()` registra `capability.revocation.cleared` / `CAPABILITY_REVOCATION_CLEARED` con `capability_id` obligatorio y `report_id`, `decision_id` y `transition_id` en `None`. Registra la transición administrativa `REVOKED -> OBSERVED`; el Capability Registry sigue siendo la autoridad.
-- Tasks 29–30: los dos incidentes de publicación usan `READY_GATE_PUBLICATION_FAILED` y `RUNTIME_READY_PUBLICATION_FAILED`. Nunca se persiste texto de excepción ni payload crudo del fallo del EventBus.
+- Tasks 29–30: los incidentes usan `READY_GATE_GRANTED_PUBLICATION_FAILED`, `READY_GATE_DENIED_PUBLICATION_FAILED`, `READY_TRANSITION_APPLIED_PERSISTENCE_FAILED` y `RUNTIME_READY_PUBLICATION_FAILED`, y Task 30 reconcilia el `PENDING` que puede dejar la persistencia fallida de `APPLIED`. Nunca se persiste texto de excepción ni payload crudo del fallo del EventBus.
 
 ## Puertos principales
 
@@ -1102,6 +1122,7 @@ Se cubren como mínimo:
 - event delivery zero, parcial y fallida según policy;
 - report stale o de identidad/profile distinto;
 - crash después de `PENDING` y antes de `READY`;
+- fallo de persistencia de `APPLIED` después de `READY` (el runtime permanece `READY` y la fila puede quedar `PENDING`);
 - fallo de `runtime.ready` después de `APPLIED`.
 
 ## Privacidad y seguridad
