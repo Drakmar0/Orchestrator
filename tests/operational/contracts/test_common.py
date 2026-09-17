@@ -6,6 +6,7 @@ import pytest
 from pydantic import BaseModel, ValidationError
 
 from orchestrator.contracts.security import ProvenanceEntry
+from orchestrator.operational.contracts.audit import OperationalAuditRecord
 from orchestrator.operational.contracts.capabilities import (
     CapabilityAssessment,
     CapabilityRecord,
@@ -35,6 +36,10 @@ from orchestrator.operational.contracts.readiness import (
     ReadinessCheck,
     ReadinessEvaluationRecord,
 )
+from orchestrator.operational.contracts.ready_gate import (
+    ReadyGateDecision,
+    ReadyTransitionRecord,
+)
 
 
 UTC_NOW = datetime(2026, 9, 15, 12, 0, tzinfo=timezone.utc)
@@ -58,6 +63,9 @@ COMMON_MODELS = (
     OperationalReadinessPolicy,
     ReadinessEvaluationRecord,
     OperationalReadinessReport,
+    ReadyGateDecision,
+    ReadyTransitionRecord,
+    OperationalAuditRecord,
 )
 
 
