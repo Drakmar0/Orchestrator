@@ -33,6 +33,8 @@
 - Safe probe capture is capped at 4096 raw bytes before decoding, and sanitized diagnostic excerpts are capped at 512 characters.
 - The local-storage minimum is exactly 104857600 bytes (100 MiB).
 - Every current-state update uses optimistic concurrency. Histories, results, reports, checks, decisions, and audit records are append-only.
+- `OperationalAuditRecord` is a generic, closed, append-only operational audit contract (spec C6). It is never a source of truth, never carries exception text, raw payloads, paths, commands, or secrets, and its `event_type`/`code` taxonomy accepts no free-form values.
+- The C6 audit taxonomy is closed: a fact that no defined `event_type`/`code` can express requires an architectural decision before it is persisted, never a new code or a textual payload.
 - Events, evidence, logs, and committed configuration never contain passwords, credential-bearing DSNs, raw environment dumps, unbounded stdout/stderr, personal paths, or exception text.
 - `ReadyGate` is the only V0.1-C component allowed to request `INITIALIZING -> READY` through `FoundationRuntime.transition_to()`.
 - Use TDD for every executable task: observe RED, implement minimum GREEN, refactor, run focused and regression tests, run `git diff --check`, and commit only fresh verified work.
@@ -380,11 +382,12 @@ git commit -m "feat: define operational readiness contracts"
 - Create: `src/orchestrator/operational/contracts/ready_gate.py`
 - Create: `src/orchestrator/operational/contracts/audit.py`
 - Create: `tests/operational/contracts/test_ready_gate.py`
+- Create: `tests/operational/contracts/test_audit.py`
 - Modify: `tests/operational/contracts/test_common.py`
 
 **Interfaces:**
 - Consumes: `SystemState`, `ProvenanceEntry`, UTC and digest validators.
-- Produces: `ReadyGateDecision`, `ReadyTransitionRecord`, their enums, and a sanitized `OperationalAuditRecord`.
+- Produces: `ReadyGateOutcome`, `GateDenialCode`, `ReadyTransitionStatus`, `ReadyTransitionFailureCode`, `ReadyGateDecision`, `ReadyTransitionRecord`, `OperationalAuditEventType`, `OperationalAuditCode`, and a sanitized, append-only `OperationalAuditRecord`.
 
 - [ ] **Step 1: Write gate lifecycle and audit tests**
 
@@ -400,15 +403,22 @@ def test_transition_record_only_represents_initializing_to_ready() -> None:
         transition_record(from_state=SystemState.CREATED, to_state=SystemState.READY)
 ```
 
-Test `PENDING -> APPLIED|FAILED|ABANDONED`, terminal immutability, revision, failure-code rules, evidence reference digest, and audit payload sanitization.
+Test `PENDING`/`APPLIED`/`FAILED`/`ABANDONED` shapes, revision, `created_at`/`updated_at` ordering, denial reason ordering and duplicates, evidence reference digest, `COMMON_MODELS` guards, the exact C6 audit taxonomy, and audit payload sanitization:
+
+- exact `OperationalAuditEventType` values and exact `OperationalAuditCode` values;
+- exact `OperationalAuditRecord` field set and order, UTC `occurred_at`, naive rejection, non-empty canonical deduplicated provenance, mandatory `correlation_id`/`causation_id`, and the `causation_id == correlation_id` root case;
+- `evidence_reference` accepted only as `sha256:<64 lowercase hex>` and `None` where C6 allows it, rejecting uppercase, wrong length, paths, and URLs;
+- `capability_id` accepted only as a normalized provider-neutral ID bounded to 128 characters, rejecting empty, uppercase, malformed dot structure, and path-like values;
+- the full event/code matrix, every permitted `READY_GATE_DENIED` denial code, mismatched event/code rejection, forbidden unrelated IDs per event type, extra-field rejection, mutation rejection, and nested provenance immutability;
+- absence of `Any`/`object`/`dict`/`list`/`set` in the public model graph and absence of diagnostic or payload field names.
 
 - [ ] **Step 2: Run RED**
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest tests\operational\contracts\test_ready_gate.py -v -p no:cacheprovider
+.\.venv\Scripts\python.exe -m pytest tests\operational\contracts\test_ready_gate.py tests\operational\contracts\test_audit.py -v -p no:cacheprovider
 ```
 
-Expected: gate and audit contract imports fail.
+Expected: gate and audit contract imports fail. Confirm the failure is caused only by the missing `ready_gate` and `audit` modules; a failure with any other cause is invalid RED.
 
 - [ ] **Step 3: Implement gate and audit contracts**
 
@@ -424,20 +434,23 @@ class ReadyTransitionStatus(StrEnum):
     ABANDONED = "ABANDONED"
 ```
 
-Use the exact reason ordering and fields from the spec. `OperationalAuditRecord` stores IDs, typed code, timestamps, correlation/causation IDs, evidence reference, and immutable provenance; it stores no exception text or arbitrary mapping.
+Use the exact fields, enum values, and reason ordering from the spec (`C5 — READY Gate` and `C6 — Operational Audit`). `ReadyTransitionFailureCode` is the transition-row failure code and is never the audit `code`. `OperationalAuditRecord` stores only the fourteen C6 fields: IDs, typed event type and code, timestamps, correlation/causation IDs, optional capability ID and evidence reference, and immutable provenance; it stores no exception text, arbitrary mapping, path, command, or EventBus payload. Enforce the C6 invariants per event type, keep the taxonomy closed, and add no fields, enums, or free-form strings. Task 5 defines contracts only: no repository, event, service, persistence, or wiring code.
+
+Also extend `COMMON_MODELS` in `tests/operational/contracts/test_common.py` with `ReadyGateDecision`, `ReadyTransitionRecord`, and `OperationalAuditRecord` so the shared structural, deep-immutability, and forbidden-annotation guards cover them. Task 5 validates record shape only: the `PENDING -> APPLIED | FAILED | ABANDONED` transition table and terminal immutability are enforced by the versioned repository and gate tasks (12–13, 29–30), exactly as `ReadinessEvaluationRecord` shape is separated from Task 27 lifecycle enforcement.
 
 - [ ] **Step 4: Run GREEN and all operational-contract tests**
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest tests\operational\contracts -q -p no:cacheprovider
-.\.venv\Scripts\python.exe -m pytest tests\contracts -q -p no:cacheprovider
+.\.venv\Scripts\python.exe -m pytest tests\operational\contracts\test_ready_gate.py tests\operational\contracts\test_audit.py tests\operational\contracts\test_common.py -q -p no:cacheprovider
+.\.venv\Scripts\python.exe -m pytest tests\operational\contracts tests\contracts -q -p no:cacheprovider
+.\.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider
 git diff --check
 ```
 
 - [ ] **Step 5: Commit**
 
 ```powershell
-git add src/orchestrator/operational/contracts/ready_gate.py src/orchestrator/operational/contracts/audit.py tests/operational/contracts/test_ready_gate.py tests/operational/contracts/test_common.py
+git add src/orchestrator/operational/contracts/ready_gate.py src/orchestrator/operational/contracts/audit.py tests/operational/contracts/test_ready_gate.py tests/operational/contracts/test_audit.py tests/operational/contracts/test_common.py
 git diff --cached --check
 .\.venv\Scripts\python.exe -m pytest tests\operational\contracts tests\contracts -q -p no:cacheprovider
 git commit -m "feat: define ready gate contracts"
@@ -920,6 +933,8 @@ class SqlAlchemyOperationalUnitOfWork:
 
 Translate SQLAlchemy/driver errors once at the adapter boundary. Do not catch typed domain errors and rewrite them as generic failures.
 
+The audit repository is append-only: it exposes append, get, and typed query/list only, and never update, delete, replace, or upsert. A retry with the same `audit_id` and identical canonical content may be idempotent; divergent content with the same ID is rejected.
+
 - [ ] **Step 4: Run GREEN and regression tests**
 
 ```powershell
@@ -986,7 +1001,7 @@ if result.rowcount != 1:
     raise OptimisticConcurrencyError("capability revision changed")
 ```
 
-Use canonical serialized contract content for append-only equality. Never silently last-write-wins.
+Use canonical serialized contract content for append-only equality. Never silently last-write-wins. Audit records have no update path at all: append-only equality and ID/content conflict rules apply, and no code path may update, replace, or delete an existing `OperationalAuditRecord`.
 
 - [ ] **Step 4: Run GREEN and repository regressions**
 
@@ -1057,6 +1072,8 @@ class CapabilityRegistry:
 ```
 
 Keep enrollment, trust, authorization, and probes outside the registry.
+
+`build_revocation_clear_audit` produces a C6 `OperationalAuditRecord` with `event_type=capability.revocation.cleared`, `code=CAPABILITY_REVOCATION_CLEARED`, required `capability_id`, `report_id`/`decision_id`/`transition_id` as `None`, mandatory `correlation_id`/`causation_id`, and non-empty canonical provenance. It carries no exception text, executable path, or provider reference, and the registry remains the authority for the `REVOKED -> OBSERVED` state.
 
 - [ ] **Step 4: Run GREEN and ingestion regressions**
 
@@ -2126,6 +2143,8 @@ def evaluate(self, report: OperationalReadinessReport, context: ReadyGateContext
 
 Event payloads use `primary_reason_code` and `reason_code_count`; they include no evidence or secrets. Publication failure before READY marks transition failed. Failure after APPLIED never rolls READY back.
 
+The gate appends the matching C6 audit records for its own outcomes: `ready_gate.granted`/`GATE_GRANTED`, `ready_gate.denied`/the matching `GATE_DENIED_*` code, `ready_transition.applied`/`TRANSITION_APPLIED`, and `ready_transition.failed`/`TRANSITION_FAILED_EVENT_PUBLICATION`. The two publication incident classes are `READY_GATE_PUBLICATION_FAILED`/`GATE_EVENT_PUBLICATION_FAILED` (durable `GRANTED` decision, `PENDING` transition exists, `ready_gate.granted` cannot be published, `READY` not applied) and `RUNTIME_READY_PUBLICATION_FAILED`/`RUNTIME_READY_EVENT_PUBLICATION_FAILED` (`READY` already applied, record `APPLIED`, `runtime.ready` cannot be published, no rollback and no `FAILED` transition). Incident records carry IDs, codes, and evidence references only: never exception text, stack traces, paths, DSNs, or raw EventBus failure payloads. A failure that no C6 `event_type`/`code` can express stops the task for an architectural decision instead of inventing a code.
+
 - [ ] **Step 4: Run GREEN and runtime/event regressions**
 
 ```powershell
@@ -2202,6 +2221,8 @@ def evaluate(self, snapshot: LocalRuntimeSnapshot) -> OperationalReadinessReport
 ```
 
 Wire operational services after successful LocalRuntime bootstrap. Keep FoundationRuntime as sole state owner and preserve JSON identity/Worker repositories.
+
+Reconciliation appends `ready_transition.abandoned`/`TRANSITION_ABANDONED_RESTART_RECONCILIATION` for each previous-boot `PENDING` record it abandons. The audit record never applies `READY`, never reuses a previous report, and never replaces `ReadyTransitionRecord`, which remains authoritative for the row status.
 
 - [ ] **Step 4: Run GREEN and all non-PostgreSQL regressions**
 
@@ -2328,7 +2349,8 @@ git commit -m "test: verify operational readiness and failures"
 | C2 Qualification Registry | 3, 15 | Profile catalog, versioning, validation, and immutable contract tests |
 | C3 Qualification Engine | 16–23 | Environment, runner, controlled probes, deterministic policy, claims, leases, completion, and freshness tests |
 | C4 Operational Readiness | 4, 24–27 | Policy, eleven fixed checks, optional capability checks, persisted reports, claims, and transient outage tests |
-| C5 READY Gate | 5, 28–30 | FoundationRuntime transition, decision/event/audit behavior, gate state machine, reconciliation, and wiring tests |
+| C5 READY Gate | 5, 28–30 | FoundationRuntime transition, decision/event behavior, gate state machine, reconciliation, and wiring tests |
+| C6 Operational Audit | 5, 12–14, 29–30 | Closed audit taxonomy, append-only audit contract tests, revocation audit, and publication-incident audit behavior |
 | Cross-component and failure proof | 31 | Real PostgreSQL contracts, Two-Boot READY, failure injection, verification script, and clean-tree gate |
 
 ## V0.1-C Completion Gate
@@ -2345,4 +2367,4 @@ git status --short
 git log --oneline --decorate -35
 ```
 
-The milestone closes only when the real PostgreSQL schema and repositories, claims/leases, qualification, freshness, all readiness checks, report persistence, READY gate, reconciliation, Two-Boot READY proof, and failure matrix pass; `git status --short` is empty; `main` remains `031f93b`; V0.1-B remains `70ab5e4`; and no path equates READY with authorization or execution.
+The milestone closes only when the real PostgreSQL schema and repositories, claims/leases, qualification, freshness, all readiness checks, report persistence, READY gate, closed operational audit taxonomy, reconciliation, Two-Boot READY proof, and failure matrix pass; `git status --short` is empty; `main` remains `031f93b`; V0.1-B remains `70ab5e4`; and no path equates READY with authorization or execution.

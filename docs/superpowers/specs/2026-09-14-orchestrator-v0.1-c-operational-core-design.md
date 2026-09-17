@@ -41,13 +41,14 @@ OBSERVED != QUALIFIED != READY != AUTHORIZED != EXECUTED
 
 ## Alcance
 
-V0.1-C se divide en cinco componentes:
+V0.1-C se divide en seis componentes:
 
 - C1 — Persistence Fabric;
 - C2 — Capability Registry;
 - C3 — Qualification Engine;
 - C4 — Integrated Operational Verification;
-- C5 — READY Gate.
+- C5 — READY Gate;
+- C6 — Operational Audit.
 
 Cada componente tiene contratos y puertos propios. El dominio no importa SQLAlchemy, Psycopg ni adaptadores concretos. Todos los contratos nuevos heredan de `ContractModel`, prohíben campos extra y son profundamente inmutables: usan escalares, enums, UUID, `datetime` y tuples de contratos inmutables. No contienen `dict`, `list`, `set`, `object`, `Any`, funciones ejecutables, adaptadores ni modelos ORM.
 
@@ -345,6 +346,8 @@ La requalification automática nunca cambia `REVOKED`. `clear_revocation()` es u
 ```text
 REVOKED -> OBSERVED
 ```
+
+La auditoría de esa operación usa el contrato genérico de C6: `event_type=capability.revocation.cleared`, `code=CAPABILITY_REVOCATION_CLEARED`, `capability_id` obligatorio y `report_id`, `decision_id` y `transition_id` en `None`. El Capability Registry sigue siendo la autoridad del estado; el audit record sólo registra el hecho.
 
 Después puede ocurrir `OBSERVED -> QUALIFICATION_PENDING -> QUALIFIED`. No existe transición directa `REVOKED -> QUALIFIED`.
 
@@ -844,15 +847,156 @@ El orden exacto es:
 7. en una UoW actualizar el transition record a `APPLIED`;
 8. publicar `runtime.ready`.
 
-Si `ready_gate.evaluated` o `ready_gate.granted` falla, no se solicita `READY`; el transition record cambia a `FAILED/GRANTED_EVENT_PUBLICATION_FAILED`, el runtime permanece `INITIALIZING` y se persiste un incidente. Si la transición falla, el record cambia a `FAILED/STATE_TRANSITION_FAILED` y se propaga.
+Si `ready_gate.evaluated` o `ready_gate.granted` falla, no se solicita `READY`; el transition record cambia a `FAILED/GRANTED_EVENT_PUBLICATION_FAILED`, el runtime permanece `INITIALIZING` y se persiste un incidente con `event_type=ready_gate.publication_failed` y `code=GATE_EVENT_PUBLICATION_FAILED` (C6). Si la transición falla, el record cambia a `FAILED/STATE_TRANSITION_FAILED` y se propaga.
 
-Una vez aplicado `READY`, no se revierte por un fallo posterior. Si actualizar `APPLIED` falla, el estado permanece `READY`, se intenta persistir un incidente y el error se propaga; el record `PENDING` será reconciliado en el siguiente boot. Si `runtime.ready` falla, el estado continúa `READY`, el record continúa `APPLIED` y se registra el incidente sin transicionar a `FAILED`.
+Una vez aplicado `READY`, no se revierte por un fallo posterior. Si actualizar `APPLIED` falla, el estado permanece `READY`, se intenta persistir un incidente y el error se propaga; el record `PENDING` será reconciliado en el siguiente boot. Si `runtime.ready` falla, el estado continúa `READY`, el record continúa `APPLIED` y se registra el incidente sin transicionar a `FAILED`, con `event_type=runtime.ready.publication_failed` y `code=RUNTIME_READY_EVENT_PUBLICATION_FAILED` (C6). Ningún audit record revierte `READY`: la auditoría registra hechos, no estados.
 
 ### Reconciliación
 
 `ReadyTransitionReconciler` corre durante un nuevo boot antes de una evaluación nueva. Todo record `PENDING` de un boot anterior cambia a `ABANDONED/PENDING_FROM_PREVIOUS_BOOT` bajo optimistic concurrency. Nunca aplica `READY` automáticamente ni reutiliza el report previo. Un `PENDING` del boot actual pertenece exclusivamente al gate que lo creó.
 
 Cada boot comienza su ciclo operacional desde `INITIALIZING`, verifica PostgreSQL, freshness y readiness, y ejecuta nuevamente el gate. `READY` es propiedad del estado actual, no un certificado perpetuo.
+
+## C6 — Operational Audit
+
+### Naturaleza y autoridad
+
+`OperationalAuditRecord` es un contrato genérico, append-only, de auditoría operacional. No es específico del READY Gate: en V0.1-C registra decisiones del gate, resultados de transición, incidentes de publicación y la limpieza administrativa de revocación de capabilities.
+
+El audit record no es source of truth de ningún estado:
+
+- `ReadyGateDecision` conserva la autoridad sobre `GRANTED`/`DENIED`, su denial code y el report usado;
+- `ReadyTransitionRecord` conserva la autoridad sobre `PENDING`, `APPLIED`, `FAILED` y `ABANDONED`;
+- `OperationalReadinessReport` conserva la autoridad sobre la evaluación de readiness;
+- el Capability Registry conserva la autoridad sobre el estado de cada capability.
+
+El audit record sólo referencia esos hechos por ID, code y `evidence_reference`; nunca duplica evidence, checks ni estado, y nunca recalcula readiness (C4 sigue siendo la única autoridad de evaluación). Registrar un hecho no habilita nada: `READY != AUTHORIZED != EXECUTED` se mantiene.
+
+### Contrato
+
+```text
+OperationalAuditRecord
+  audit_id: UUID
+  event_type: OperationalAuditEventType
+  code: OperationalAuditCode
+  occurred_at: datetime
+  system_identity_id: UUID
+  worker_id: UUID
+  report_id: UUID | None
+  decision_id: UUID | None
+  transition_id: UUID | None
+  capability_id: str | None
+  correlation_id: UUID
+  causation_id: UUID
+  evidence_reference: str | None
+  provenance: tuple[ProvenanceEntry, ...]
+```
+
+Ese es el orden exacto de campos y no se añaden campos adicionales. El contrato hereda de `ContractModel`, es `frozen=True`, usa `extra="forbid"`, es profundamente inmutable y no contiene campos abiertos: no admite `Any`, `object`, `dict`, `list`, `set`, payload libre ni metadata arbitraria. Reutiliza `ProvenanceEntry`; no se define un segundo modelo de provenance.
+
+El contrato no contiene `boot_id`. La causalidad disponible es suficiente para V0.1-C y Task 5 no introduce identidad de boot ni `BootSession`.
+
+`occurred_at` es obligatorio, timezone-aware con offset UTC, y se valida con la convención existente `require_utc_datetime`. No se admiten datetimes naive. La persistencia futura usa `TIMESTAMPTZ`.
+
+`provenance` es obligatorio, no vacío, con orden canónico, deduplicación exacta, serialización estable y mutabilidad profunda, siguiendo las reglas de provenance de V0.1-B.
+
+`correlation_id` y `causation_id` son UUID obligatorios y nunca `None`. `correlation_id` identifica la operación u origen causal que produce el registro; `causation_id` identifica el evento o acción inmediata que lo causa. Para una acción raíz sin padre, `causation_id == correlation_id`, exactamente como en la cadena causal de V0.1-B. No se inventa un segundo sistema causal.
+
+### OperationalAuditEventType
+
+```python
+class OperationalAuditEventType(StrEnum):
+    READY_GATE_GRANTED = "ready_gate.granted"
+    READY_GATE_DENIED = "ready_gate.denied"
+    READY_TRANSITION_APPLIED = "ready_transition.applied"
+    READY_TRANSITION_FAILED = "ready_transition.failed"
+    READY_TRANSITION_ABANDONED = "ready_transition.abandoned"
+    READY_GATE_PUBLICATION_FAILED = "ready_gate.publication_failed"
+    RUNTIME_READY_PUBLICATION_FAILED = "runtime.ready.publication_failed"
+    CAPABILITY_REVOCATION_CLEARED = "capability.revocation.cleared"
+```
+
+No existe `str` libre: `event_type` sólo acepta estos ocho valores y el contrato rechaza cualquier otro.
+
+### OperationalAuditCode
+
+```python
+class OperationalAuditCode(StrEnum):
+    GATE_GRANTED = "GATE_GRANTED"
+    GATE_DENIED_REPORT_EXPIRED = "GATE_DENIED_REPORT_EXPIRED"
+    GATE_DENIED_REPORT_IDENTITY_MISMATCH = "GATE_DENIED_REPORT_IDENTITY_MISMATCH"
+    GATE_DENIED_REPORT_WORKER_MISMATCH = "GATE_DENIED_REPORT_WORKER_MISMATCH"
+    GATE_DENIED_POLICY_VERSION_MISMATCH = "GATE_DENIED_POLICY_VERSION_MISMATCH"
+    GATE_DENIED_REPORT_NOT_READY = "GATE_DENIED_REPORT_NOT_READY"
+    GATE_DENIED_INVALID_RUNTIME_STATE = "GATE_DENIED_INVALID_RUNTIME_STATE"
+    TRANSITION_APPLIED = "TRANSITION_APPLIED"
+    TRANSITION_FAILED_EVENT_PUBLICATION = "TRANSITION_FAILED_EVENT_PUBLICATION"
+    TRANSITION_ABANDONED_RESTART_RECONCILIATION = "TRANSITION_ABANDONED_RESTART_RECONCILIATION"
+    GATE_EVENT_PUBLICATION_FAILED = "GATE_EVENT_PUBLICATION_FAILED"
+    RUNTIME_READY_EVENT_PUBLICATION_FAILED = "RUNTIME_READY_EVENT_PUBLICATION_FAILED"
+    CAPABILITY_REVOCATION_CLEARED = "CAPABILITY_REVOCATION_CLEARED"
+```
+
+`OperationalAuditCode` es el tipo del campo `code`. `GateDenialCode` y `ReadyTransitionFailureCode` describen la decisión del gate y la fila de transición; son conceptos distintos y nunca se usan como el tipo del audit code. En particular, `GRANTED_EVENT_PUBLICATION_FAILED` es el failure code de la fila de transición y `TRANSITION_FAILED_EVENT_PUBLICATION` es el audit code del hecho auditado.
+
+`GATE_DENIED_INVALID_RUNTIME_STATE` existe en la taxonomía como registro externo del misuse de API descrito en C5; el método público del gate sigue lanzando `RuntimeError` sin consumir IDs ni reloj, sin crear decisión, transition record ni audit record.
+
+### capability_id
+
+`capability_id` es `str | None`. Cuando está presente debe ser no vacío, de máximo 128 caracteres, normalizado y provider-neutral, y no puede ser ruta ejecutable, comando ni provider reference. El patrón exacto es:
+
+```text
+^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$
+```
+
+El ID identifica la capability en el registro operacional; no transporta proveedor, ejecutable ni argumentos.
+
+### evidence_reference
+
+`evidence_reference` es `str | None`. Cuando está presente usa exclusivamente `sha256:<64 hexadecimales en minúscula>`:
+
+```text
+^sha256:[0-9a-f]{64}$
+```
+
+Longitud total exacta: 71 caracteres. No es URL, no es ruta, no es payload y no es evidence cruda: referencia el artefacto persistido sin duplicar su contenido.
+
+### Invariantes por event type
+
+| `event_type` | `code` exacto | IDs requeridos | IDs en `None` | `evidence_reference` |
+|---|---|---|---|---|
+| `READY_GATE_GRANTED` | `GATE_GRANTED` | `report_id`, `decision_id`, `transition_id` | `capability_id` | requerido |
+| `READY_GATE_DENIED` | un `GATE_DENIED_*` permitido | `report_id`, `decision_id` | `transition_id`, `capability_id` | requerido |
+| `READY_TRANSITION_APPLIED` | `TRANSITION_APPLIED` | `report_id`, `decision_id`, `transition_id` | `capability_id` | requerido |
+| `READY_TRANSITION_FAILED` | `TRANSITION_FAILED_EVENT_PUBLICATION` | `report_id`, `decision_id`, `transition_id` | `capability_id` | requerido |
+| `READY_TRANSITION_ABANDONED` | `TRANSITION_ABANDONED_RESTART_RECONCILIATION` | `report_id`, `decision_id`, `transition_id` | `capability_id` | requerido |
+| `READY_GATE_PUBLICATION_FAILED` | `GATE_EVENT_PUBLICATION_FAILED` | `report_id`, `decision_id`, `transition_id` | `capability_id` | requerido |
+| `RUNTIME_READY_PUBLICATION_FAILED` | `RUNTIME_READY_EVENT_PUBLICATION_FAILED` | `report_id`, `decision_id`, `transition_id` | `capability_id` | requerido |
+| `CAPABILITY_REVOCATION_CLEARED` | `CAPABILITY_REVOCATION_CLEARED` | `capability_id` | `report_id`, `decision_id`, `transition_id` | opcional |
+
+`READY_GATE_DENIED` admite exactamente estos codes: `GATE_DENIED_REPORT_EXPIRED`, `GATE_DENIED_REPORT_IDENTITY_MISMATCH`, `GATE_DENIED_REPORT_WORKER_MISMATCH`, `GATE_DENIED_POLICY_VERSION_MISMATCH`, `GATE_DENIED_REPORT_NOT_READY` y `GATE_DENIED_INVALID_RUNTIME_STATE`. El code corresponde exactamente al denial code de la `ReadyGateDecision` (`GATE_DENIED_REPORT_EXPIRED` ↔ `REPORT_EXPIRED`, `GATE_DENIED_REPORT_IDENTITY_MISMATCH` ↔ `REPORT_IDENTITY_MISMATCH`, `GATE_DENIED_REPORT_WORKER_MISMATCH` ↔ `REPORT_WORKER_MISMATCH`, `GATE_DENIED_POLICY_VERSION_MISMATCH` ↔ `POLICY_VERSION_MISMATCH`, `GATE_DENIED_REPORT_NOT_READY` ↔ `REPORT_NOT_READY`, `GATE_DENIED_INVALID_RUNTIME_STATE` ↔ `INVALID_RUNTIME_STATE`). La decisión conserva su orden canónico de reason codes y cada audit record registra exactamente un code.
+
+Semántica de los dos incidentes de publicación:
+
+- `READY_GATE_PUBLICATION_FAILED`: la decisión `GRANTED` es durable, existe un transition record `PENDING`, falla la publicación de `ready_gate.granted` y `READY` no se aplica;
+- `RUNTIME_READY_PUBLICATION_FAILED`: `READY` ya está aplicado, el `ReadyTransitionRecord` está `APPLIED` y falla la publicación de `runtime.ready`. Este audit record nunca revierte `READY` ni cambia el record a `FAILED`.
+
+La taxonomía es cerrada. Un incidente operacional que no pueda expresarse con estos event types y codes no se registra con un code libre ni con un payload textual: requiere decisión arquitectónica previa. La matriz anterior es completa para Task 5 y no admite valores adicionales.
+
+### Sanitización
+
+El contrato no tiene campos nombrados ni semánticamente equivalentes a `message`, `detail`, `error`, `exception`, `exception_text`, `traceback`, `stack_trace`, `stdout`, `stderr`, `command`, `raw_command`, `path`, `raw_path`, `dsn`, `secret`, `payload`, `metadata` o `context`.
+
+Nunca se guardan texto de excepción, nombre de clase de excepción, traceback, stdout, stderr, credenciales, secretos, DSN completo, rutas del filesystem, comandos crudos, mappings arbitrarios ni payloads del EventBus. La seguridad no depende de un escaneo heurístico de substrings: el contrato es seguro porque su estructura de campos es cerrada y todo lo demás se rechaza.
+
+### Append-only
+
+`OperationalAuditRecord` es inmutable después de su creación. `OperationalAuditRepository` (Tasks 12–13) expone semántica equivalente a `append`, `get` y query/list tipada; no expone semántica equivalente a `update`, `delete`, `replace` ni `upsert`. Un retry con el mismo `audit_id` y contenido canónico idéntico puede ser idempotente; contenido divergente con el mismo ID se rechaza. El repositorio no se implementa en Task 5: aquí sólo se fija el contrato y su semántica de escritura.
+
+### Consumidores en V0.1-C
+
+- Task 14: `clear_revocation()` registra `capability.revocation.cleared` / `CAPABILITY_REVOCATION_CLEARED` con `capability_id` obligatorio y `report_id`, `decision_id` y `transition_id` en `None`. Registra la transición administrativa `REVOKED -> OBSERVED`; el Capability Registry sigue siendo la autoridad.
+- Tasks 29–30: los dos incidentes de publicación usan `READY_GATE_PUBLICATION_FAILED` y `RUNTIME_READY_PUBLICATION_FAILED`. Nunca se persiste texto de excepción ni payload crudo del fallo del EventBus.
 
 ## Puertos principales
 
@@ -875,7 +1019,7 @@ Las interfaces devuelven contratos de dominio. Las implementaciones PostgreSQL d
 
 V0.1-C se integra en este orden:
 
-1. contratos operacionales, validación UTC e inmutabilidad profunda;
+1. contratos operacionales, contrato genérico de auditoría operacional (C6), validación UTC e inmutabilidad profunda;
 2. configuración segura, mappers, schema Alembic, repositories y UoW;
 3. ingestión de observations y Capability Registry;
 4. SafeProbeRunner, profiles, qualification policy y engine;
@@ -899,6 +1043,8 @@ No se habilita la transición a `READY` antes de disponer del gate completo y su
 - requiredness sólo desde OperationalProfile;
 - validación de profiles, probes, environment y evidence sanitizada;
 - precondición del gate sin consumo de IDs/reloj ni efectos;
+- matriz evento/código del contrato de auditoría, IDs requeridos y prohibidos por event type, causalidad obligatoria y provenance no vacío canónico;
+- evidence reference `sha256` exacta, capability ID normalizado y ausencia de campos abiertos, texto diagnóstico o payloads;
 - tabla de transición con única adición `INITIALIZING -> READY`.
 
 ### Contract tests PostgreSQL
@@ -992,7 +1138,7 @@ V0.1-C se considera completa sólo cuando evidencia conjuntamente:
 - OperationalReadinessVerifier y report persistido;
 - ReadyGate con decision y transition records;
 - transición única `INITIALIZING -> READY`;
-- auditoría y eventos sanitizados;
+- auditoría operacional append-only con contrato cerrado y eventos sanitizados;
 - integration tests PostgreSQL;
 - Two-Boot READY Test;
 - matriz de failure injection;
