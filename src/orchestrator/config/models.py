@@ -2,7 +2,7 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import parse_qsl, urlsplit
 
-from pydantic import Field, field_validator
+from pydantic import ConfigDict, Field, field_validator
 
 from orchestrator.contracts.base import ContractModel
 from orchestrator.operational.contracts import SecretReference
@@ -52,6 +52,14 @@ class PostgreSQLConfig(ContractModel):
     resolution happens only in the persistence adapter at connection time.
     """
 
+    # Local hardening: rejected inputs must never echo back through
+    # ValidationError rendering; ContractModel stays unchanged.
+    model_config = ConfigDict(
+        frozen=True,
+        extra="forbid",
+        hide_input_in_errors=True,
+    )
+
     target: str = Field(min_length=1)
     secret: SecretReference
     # Alembic is the schema version authority; the build requires exactly one
@@ -66,6 +74,14 @@ class PostgreSQLConfig(ContractModel):
 
 
 class OperationalConfig(ContractModel):
+    # Nested errors are rendered by the outermost model, so this model needs
+    # hide_input_in_errors itself; ContractModel stays unchanged.
+    model_config = ConfigDict(
+        frozen=True,
+        extra="forbid",
+        hide_input_in_errors=True,
+    )
+
     postgresql: PostgreSQLConfig
 
 

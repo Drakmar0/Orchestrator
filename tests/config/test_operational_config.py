@@ -20,6 +20,12 @@ OPERATIONAL_MODELS = (OperationalConfig, PostgreSQLConfig)
 VALID_TARGET = "postgresql+psycopg://db.example/orchestrator"
 VALID_SECRET = SecretReference(provider="environment", key="TEST_DB_PASSWORD")
 VALID_REVISION = "0001_v01c_operational_core"
+# Distinct test values: the opaque reference key may appear in serialized
+# configuration; the resolved secret value must never appear anywhere.
+RESOLVED_SECRET = "v0_1_c_test_secret_7F3A91"
+SENSITIVE_TARGET = (
+    "postgresql+psycopg://db-user:" + RESOLVED_SECRET + "@db.example/orchestrator"
+)
 
 
 def postgresql_config(
@@ -64,8 +70,10 @@ def test_postgres_config_separates_target_from_secret() -> None:
     assert config.target == VALID_TARGET
     assert config.secret == VALID_SECRET
     assert config.required_revision == VALID_REVISION
-    # Case-sensitive: the JSON carries no password field and no secret value.
-    assert "password" not in config.model_dump_json()
+    # Structural/value checks: the opaque reference key may appear in the
+    # serialized configuration; the resolved secret value must not.
+    assert "TEST_DB_PASSWORD" in config.model_dump_json()
+    assert RESOLVED_SECRET not in config.model_dump_json()
 
 
 def test_postgres_config_json_never_contains_a_resolved_password() -> None:
@@ -77,7 +85,85 @@ def test_postgres_config_json_never_contains_a_resolved_password() -> None:
         "secret": {"provider": "environment", "key": "TEST_DB_PASSWORD"},
         "required_revision": VALID_REVISION,
     }
-    assert "password" not in json.dumps(dumped)
+    assert config.model_dump() == dumped
+    assert RESOLVED_SECRET not in json.dumps(dumped)
+
+
+def test_direct_postgresql_validation_error_hides_rejected_input() -> None:
+    with pytest.raises(ValidationError) as captured:
+        postgresql_config(target=SENSITIVE_TARGET)
+
+    message = str(captured.value)
+    assert "input_value=" not in message
+    assert "input_type=" not in message
+    assert SENSITIVE_TARGET not in message
+    assert RESOLVED_SECRET not in message
+
+
+def test_nested_operational_validation_error_hides_rejected_target() -> None:
+    with pytest.raises(ValidationError) as captured:
+        OperationalConfig(
+            postgresql={
+                "target": SENSITIVE_TARGET,
+                "secret": {
+                    "provider": "environment",
+                    "key": "TEST_DB_PASSWORD",
+                },
+                "required_revision": VALID_REVISION,
+            },
+        )
+
+    message = str(captured.value)
+    assert "input_value=" not in message
+    assert "input_type=" not in message
+    assert SENSITIVE_TARGET not in message
+    assert RESOLVED_SECRET not in message
+
+
+def test_secret_reference_validation_error_hides_rejected_input() -> None:
+    with pytest.raises(ValidationError) as captured:
+        SecretReference(
+            provider="environment",
+            key="TEST_DB_PASSWORD",
+            value=RESOLVED_SECRET,
+        )
+
+    message = str(captured.value)
+    assert "input_value=" not in message
+    assert "input_type=" not in message
+    assert RESOLVED_SECRET not in message
+
+
+def test_structured_error_extraction_is_sanitized() -> None:
+    with pytest.raises(ValidationError) as captured:
+        OperationalConfig(
+            postgresql={
+                "target": SENSITIVE_TARGET,
+                "secret": {
+                    "provider": "environment",
+                    "key": "TEST_DB_PASSWORD",
+                },
+                "required_revision": VALID_REVISION,
+            },
+        )
+
+    # Raw errors() stay internal-only: they do carry the rejected input.
+    raw = captured.value.errors()
+    assert any("input" in error for error in raw)
+    sanitized = captured.value.errors(
+        include_input=False,
+        include_context=False,
+    )
+    assert sanitized
+    assert all("input" not in error and "ctx" not in error for error in sanitized)
+
+
+def test_sensitive_models_hide_validation_input_in_errors() -> None:
+    for model in (SecretReference, PostgreSQLConfig, OperationalConfig):
+        config = model.model_config
+        assert config.get("frozen") is True
+        assert config.get("extra") == "forbid"
+        assert config.get("hide_input_in_errors") is True
 
 
 @pytest.mark.parametrize(
@@ -193,9 +279,15 @@ def test_loader_loads_operational_configuration_without_resolving_secrets(
     assert config.operational is not None
     assert config.operational.postgresql.secret == VALID_SECRET
     assert config.operational.postgresql.target == VALID_TARGET
+    # Structural/value checks: the opaque reference key may appear in the
+    # serialized configuration; the resolved secret value must not.
     dumped = config.model_dump_json()
+    assert json.loads(dumped)["operational"]["postgresql"] == {
+        "target": VALID_TARGET,
+        "secret": {"provider": "environment", "key": "TEST_DB_PASSWORD"},
+        "required_revision": VALID_REVISION,
+    }
     assert "resolved-password" not in dumped
-    assert "password" not in dumped
 
 
 def test_loader_operational_precedence_keeps_existing_rules(tmp_path: Path) -> None:

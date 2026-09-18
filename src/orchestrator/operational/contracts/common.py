@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 from enum import StrEnum
 from typing import Annotated, TypeAlias
 
-from pydantic import Field, field_validator
+from pydantic import ConfigDict, Field, field_validator
 
 from orchestrator.contracts.base import ContractModel
 from orchestrator.contracts.security import ProvenanceEntry, ScalarValue
@@ -70,6 +70,14 @@ class EvidenceEntry(ContractModel):
 
 
 class SecretReference(ContractModel):
+    # Local hardening: the opaque reference key is not a secret, but rejected
+    # inputs must never echo back through ValidationError rendering.
+    model_config = ConfigDict(
+        frozen=True,
+        extra="forbid",
+        hide_input_in_errors=True,
+    )
+
     provider: str
     key: str
 
