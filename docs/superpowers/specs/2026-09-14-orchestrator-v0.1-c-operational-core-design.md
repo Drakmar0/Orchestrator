@@ -152,6 +152,12 @@ SecretReference
 
 `provider` identifica el mecanismo configurado y `key` el nombre opaco del secreto. El contrato no contiene el valor. La configuración de PostgreSQL separa un target sin credenciales de la referencia al secreto. Passwords y DSN completos con credenciales no se guardan en repo, configuración committed, eventos, evidence ni logs.
 
+`SecretReference`, `PostgreSQLConfig` y `OperationalConfig` declaran localmente `model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)`: la inmutabilidad profunda y el rechazo de campos extra se heredan de `ContractModel`, que no se modifica, y `hide_input_in_errors=True` garantiza que la representación textual del `ValidationError` no exponga el input rechazado (nunca `input_value=`, `input_type=`, el target rechazado ni ningún valor de secreto).
+
+El `ValidationError` crudo de Pydantic es internal-only. La construcción directa de estos modelos puede elevarlo, pero ningún límite público lo emite, registra, persiste ni lo coloca en eventos o evidence: `str(exc)` y `exc.errors()` no son superficies públicas, de log ni de error. Cuando se necesita información estructurada para mapear a un error público sanitizado, se usa `exc.errors(include_input=False, include_context=False)`, que no contiene el input ni el contexto arbitrario, y se traduce a los errores tipados sanitizados existentes (p. ej. `ConfigurationError`, `SecretResolutionError`).
+
+La `key` de `SecretReference` es un nombre opaco (p. ej. `TEST_DB_PASSWORD`): no es un valor secreto y puede aparecer en la serialización de la configuración. El valor resuelto del secreto nunca entra en `SecretReference`, `PostgreSQLConfig`, `OperationalConfig`, `model_dump()` ni `model_dump_json()`, y nunca aparece en errores, logs ni evidence. El target de PostgreSQL permanece libre de credenciales: nunca user-info (usuario o contraseña) ni parámetros de query con material de contraseña.
+
 La evidence de base de datos puede contener identificador sanitizado del target, resultado de conexión y revisión de schema. Nunca contiene password, URI completa con secretos ni texto arbitrario del driver.
 
 ### Concurrencia e integridad

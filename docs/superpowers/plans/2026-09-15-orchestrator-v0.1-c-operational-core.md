@@ -36,6 +36,7 @@
 - `OperationalAuditRecord` is a generic, closed, append-only operational audit contract (spec C6). It is never a source of truth, never carries exception text, raw payloads, paths, commands, or secrets, and its `event_type`/`code` taxonomy accepts no free-form values.
 - The C6 audit taxonomy is closed: a fact that no defined `event_type`/`code` can express requires an architectural decision before it is persisted, never a new code or a textual payload.
 - Events, evidence, logs, and committed configuration never contain passwords, credential-bearing DSNs, raw environment dumps, unbounded stdout/stderr, personal paths, or exception text.
+- `SecretReference`, `PostgreSQLConfig`, and `OperationalConfig` locally set `ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)`; `ContractModel` stays unchanged. Raw Pydantic `ValidationError` is internal-only: public boundaries never emit, log, persist, or place it in events or evidence, and structured extraction for sanitized public mapping uses `errors(include_input=False, include_context=False)`. Opaque `SecretReference` keys (e.g. `TEST_DB_PASSWORD`) may appear in serialized configuration; resolved secret values never enter contracts, `model_dump()`, `model_dump_json()`, public errors, logs, or evidence; the PostgreSQL target stays credential-free.
 - `ReadyGate` is the only V0.1-C component allowed to request `INITIALIZING -> READY` through `FoundationRuntime.transition_to()`.
 - Use TDD for every executable task: observe RED, implement minimum GREEN, refactor, run focused and regression tests, run `git diff --check`, and commit only fresh verified work.
 - If implementation reveals a new architectural decision, contractual contradiction, or important tradeoff, stop before choosing and return to architectural Chat.
@@ -483,7 +484,63 @@ def test_postgres_config_separates_target_from_secret() -> None:
         secret=SecretReference(provider="environment", key="TEST_DB_PASSWORD"),
         required_revision="0001_v01c_operational_core",
     )
-    assert "password" not in config.model_dump_json().lower()
+    # Structural/value checks: the opaque reference key may appear, the
+    # resolved secret value must not.
+    assert config.model_dump() == {
+        "target": "postgresql+psycopg://db.example/orchestrator",
+        "secret": {"provider": "environment", "key": "TEST_DB_PASSWORD"},
+        "required_revision": "0001_v01c_operational_core",
+    }
+    assert "TEST_DB_PASSWORD" in config.model_dump_json()
+    assert "v0_1_c_test_secret_7F3A91" not in config.model_dump_json()
+
+
+def test_direct_validation_errors_hide_rejected_input() -> None:
+    sensitive_target = (
+        "postgresql+psycopg://db-user:db-password@db.example/orchestrator"
+    )
+    with pytest.raises(ValidationError) as captured:
+        PostgreSQLConfig(
+            target=sensitive_target,
+            secret=SecretReference(provider="environment", key="TEST_DB_PASSWORD"),
+            required_revision="0001_v01c_operational_core",
+        )
+    message = str(captured.value)
+    assert "input_value=" not in message
+    assert "input_type=" not in message
+    assert sensitive_target not in message
+    assert "db-password" not in message
+
+    with pytest.raises(ValidationError) as captured:
+        OperationalConfig(
+            postgresql={
+                "target": sensitive_target,
+                "secret": {"provider": "environment", "key": "TEST_DB_PASSWORD"},
+                "required_revision": "0001_v01c_operational_core",
+            },
+        )
+    message = str(captured.value)
+    assert "input_value=" not in message
+    assert "input_type=" not in message
+    assert sensitive_target not in message
+
+
+def test_validation_errors_hide_secret_reference_input() -> None:
+    with pytest.raises(ValidationError) as captured:
+        SecretReference(
+            provider="environment",
+            key="TEST_DB_PASSWORD",
+            value="v0_1_c_test_secret_7F3A91",
+        )
+    message = str(captured.value)
+    assert "input_value=" not in message
+    assert "v0_1_c_test_secret_7F3A91" not in message
+
+    sanitized = captured.value.errors(
+        include_input=False,
+        include_context=False,
+    )
+    assert all("input" not in error and "ctx" not in error for error in sanitized)
 
 
 def test_environment_secret_resolver_reads_only_named_key() -> None:
@@ -512,7 +569,7 @@ dependencies = [
 ]
 ```
 
-Add the `postgres_integration` pytest marker. Reject targets containing a password or user-info secret. Resolve secrets only at adapter connection time and never retain the resolved value on a contract.
+Add the `postgres_integration` pytest marker. Reject targets containing a password or user-info secret. Resolve secrets only at adapter connection time and never retain the resolved value on a contract. Set `hide_input_in_errors=True` locally on `SecretReference`, `PostgreSQLConfig`, and `OperationalConfig` (each keeps `frozen=True` and `extra="forbid"`; `ContractModel` is not modified) so `str(ValidationError)` never echoes rejected input, and keep raw `ValidationError` internal-only: map structured details through `errors(include_input=False, include_context=False)` into the existing sanitized public errors.
 
 - [ ] **Step 4: Install, run GREEN, and run configuration regressions**
 
