@@ -304,5 +304,3 @@ def downgrade() -> None:
     op.drop_table("qualification_runs")
     op.drop_table("capability_assessments")
     op.drop_table("capability_records")
-
-

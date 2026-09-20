@@ -528,6 +528,3 @@ def test_alembic_files_carry_no_dsn_or_credentials() -> None:
     env_text = ENV_PATH.read_text(encoding="utf-8")
     assert "sqlalchemy.url" in env_text, "env.py must resolve the URL from configuration"
     assert "Base.metadata" in env_text, "env.py must consume the Task 9 metadata"
-
-
-
