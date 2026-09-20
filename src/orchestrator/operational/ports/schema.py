@@ -6,6 +6,6 @@ from typing import Protocol
 
 
 class SchemaRevisionReader(Protocol):
-    """Read the current Alembic schema revision without opening a migration."""
+    """Observe every current Alembic head without opening a migration."""
 
-    def current_revision(self) -> str: ...
+    def current_revision(self) -> tuple[str, ...]: ...

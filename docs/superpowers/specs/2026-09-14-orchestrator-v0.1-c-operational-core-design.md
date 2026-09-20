@@ -140,6 +140,8 @@ Alembic es la única autoridad de versión del schema. El startup y readiness nu
 
 La comparación de schema es de sólo lectura. Las migraciones se ejecutan como operación administrativa explícita fuera del flujo de readiness.
 
+`SchemaRevisionReader.current_revision() -> tuple[str, ...]` observa todos los heads de Alembic sin decidir compatibilidad. Una tabla `alembic_version` existente sin filas devuelve `()`; un head devuelve una tupla singleton; múltiples heads se devuelven completos y en orden lexicográfico ascendente, sin deduplicación silenciosa, selección preferida ni codificación delimitada. Una tabla ausente o un fallo de conexión, driver, query o lectura eleva `OperationalPersistenceError` con un mensaje estable y sanitizado. `schema_is_compatible()` conserva la autoridad de política y, para `EXACT_REVISION`, acepta únicamente `current == (required,)`. El lector no migra ni repara el schema.
+
 ### SecretReference y configuración
 
 `SecretReference` es un contrato mínimo:
@@ -1036,7 +1038,7 @@ Los puertos mínimos son:
 - `OperationalAuditRepository`: incidentes sanitizados append-only;
 - `OperationalUnitOfWorkFactory`: una UoW nueva por operación;
 - `ProbeRunner`: ejecución exclusiva de `ProbeDefinition` aprobadas;
-- `SchemaRevisionReader`: lectura de revisión Alembic;
+- `SchemaRevisionReader`: observación de todos los heads Alembic como `tuple[str, ...]`, con orden lexicográfico y sin decidir compatibilidad;
 - `SecretResolver`: resolución tardía de `SecretReference`, fuera de contratos y evidence.
 
 Las interfaces devuelven contratos de dominio. Las implementaciones PostgreSQL deben cumplir los mismos contract tests que los fakes, más pruebas reales de transacción, locking, lease, rollback y optimistic concurrency.

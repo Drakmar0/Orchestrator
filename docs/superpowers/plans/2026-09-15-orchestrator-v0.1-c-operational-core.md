@@ -669,6 +669,8 @@ git commit -m "feat: ingest operational capability observations"
 - Consumes: every operational contract from Tasks 1–5.
 - Produces: repository protocols, `OperationalUnitOfWork`, `OperationalUnitOfWorkFactory`, `ProbeRunner`, `SchemaRevisionReader`, and typed persistence errors.
 
+`SchemaRevisionReader.current_revision() -> tuple[str, ...]` observes every current Alembic head. An existing version table with zero rows yields `()`; one row yields a singleton tuple; multiple rows yield all heads in ascending lexical order without silent deduplication. A missing table or read failure raises sanitized `OperationalPersistenceError`. The reader never chooses compatibility, migrates, or repairs.
+
 - [ ] **Step 1: Write fake implementations that prove the ports are usable**
 
 ```python
@@ -881,6 +883,8 @@ git commit -m "feat: define operational PostgreSQL schema"
 **Interfaces:**
 - Consumes: `PostgreSQLConfig`, `SecretResolver`, `SchemaCompatibilityPolicy`, and `SchemaRevisionReader`.
 - Produces: sanitized engine factory, `PostgreSQLSchemaRevisionReader.current_revision()`, and `schema_is_compatible(required, current, policy) -> bool`.
+
+The reader returns `tuple[str, ...]`: `()` for an existing empty version table, a singleton for one head, and every observed head in ascending lexical order for multiple rows, without silent deduplication. A missing version table or connection/driver/query/read failure raises sanitized `OperationalPersistenceError`. Compatibility remains separate: `EXACT_REVISION` accepts only `current == (required,)`. Neither the reader nor the policy migrates or repairs schema.
 
 - [ ] **Step 1: Write fake-engine RED tests**
 

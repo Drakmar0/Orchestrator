@@ -335,8 +335,11 @@ class FakeProbeRunner:
 
 
 class FakeSchemaRevisionReader:
-    def current_revision(self) -> str:
-        return "0001_v01c_operational_core"
+    def __init__(self, heads: tuple[str, ...] = ("0001_v01c_operational_core",)) -> None:
+        self._heads = tuple(sorted(heads))
+
+    def current_revision(self) -> tuple[str, ...]:
+        return self._heads
 
 
 def method_names(protocol: type) -> set[str]:
@@ -488,9 +491,29 @@ def test_probe_runner_returns_existing_probe_result_contract() -> None:
     assert hints["definition"] is ProbeDefinition and hints["return"] is ProbeResult
 
 
-def test_schema_revision_reader_uses_existing_string_representation() -> None:
-    assert FakeSchemaRevisionReader().current_revision() == "0001_v01c_operational_core"
-    assert get_type_hints(SchemaRevisionReader.current_revision)["return"] is str
+def test_schema_revision_reader_contract_returns_tuple_of_heads() -> None:
+    assert get_type_hints(SchemaRevisionReader.current_revision)["return"] == tuple[str, ...]
+
+
+def test_schema_revision_reader_can_observe_zero_heads() -> None:
+    assert FakeSchemaRevisionReader(()).current_revision() == ()
+
+
+def test_schema_revision_reader_can_observe_one_head() -> None:
+    assert FakeSchemaRevisionReader().current_revision() == ("0001_v01c_operational_core",)
+
+
+def test_schema_revision_reader_observes_all_heads_in_canonical_order() -> None:
+    observed = FakeSchemaRevisionReader(("0002_branch_b", "0001_branch_a")).current_revision()
+    assert observed == ("0001_branch_a", "0002_branch_b")
+    assert observed == tuple(sorted(observed))
+    assert all(isinstance(head, str) for head in observed)
+
+
+def test_schema_revision_reader_never_encodes_heads_as_delimited_string() -> None:
+    observed = FakeSchemaRevisionReader(("0002_branch_b", "0001_branch_a")).current_revision()
+    assert not isinstance(observed, str)
+    assert observed != ("0001_branch_a,0002_branch_b",)
 
 
 def test_secret_resolver_remains_explicitly_importable() -> None:
