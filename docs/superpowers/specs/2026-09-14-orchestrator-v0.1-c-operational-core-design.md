@@ -132,7 +132,19 @@ class OperationalUnitOfWork(Protocol):
     def __exit__(self, exc_type, exc, traceback) -> None: ...
 ```
 
-Cada instancia posee una sola transacción. Salir sin `commit()` o con una excepción hace rollback. Un commit fallido también hace rollback y propaga un error tipado de persistencia. No se comparte una instancia entre ejecuciones concurrentes.
+Cada instancia pertenece exclusivamente al estado operacional PostgreSQL y coordina exactamente los cinco repositorios anteriores: todos comparten una sola `Session` de SQLAlchemy y una sola transacción de base de datos. El commit es explícito:
+
+```text
+with uow:
+    ...
+    uow.commit()
+```
+
+Salir del contexto sin `commit()` hace rollback; una excepción antes del commit hace rollback; un commit fallido hace rollback y propaga un `OperationalPersistenceError` sanitizado. La UoW no expone `Session` ni `Connection` en contratos de dominio o de aplicación: los adaptadores retienen la sesión en infraestructura. No se comparte una instancia entre ejecuciones concurrentes.
+
+La UoW operacional no incluye bootstrap persistence, `WorkerRegistry`, la autoridad de identidad de sistema, `SchemaRevisionReader`, `ProbeRunner`, `SecretResolver`, ejecución de comandos, migraciones Alembic, efectos externos ni transacciones distribuidas.
+
+Invariante: una transacción operacional PostgreSQL coordina atómicamente sólo mutaciones de persistencia operacional. No convierte en participantes transaccionales a sistemas externos ni a otras autoridades de persistencia.
 
 ### Schema y migrations
 
@@ -164,9 +176,51 @@ La evidence de base de datos puede contener identificador sanitizado del target,
 
 ### Concurrencia e integridad
 
-Los repositorios de estado actual usan `revision: int` positiva para optimistic concurrency. Toda actualización declara `expected_revision`; cero filas actualizadas produce `OptimisticConcurrencyError` y nunca sobrescribe silenciosamente otro cambio.
+Los repositorios versionados usan `revision: int` positiva para optimistic concurrency. El optimistic locking aplica sólo donde el contrato público committed expone `expected_revision` — `CapabilityRepository.put(..., expected_revision=...)` y `ReadyGateRepository.put_transition(..., expected_revision=...)` — y no se añade a métodos de repositorios cuyo contrato no lo declara. El `UPDATE` se condiciona por la revisión persistida: conceptualmente `UPDATE ... SET ..., revision = revision + 1 WHERE ... AND revision = expected_revision`. Exactamente una fila coincidente es éxito; cero filas produce `OptimisticConcurrencyError`. Nunca hay sobrescritura silenciosa ni protección basada sólo en un SELECT-compare en Python. Una mutación válida avanza `revision` exactamente en uno y la persistencia impide saltos arbitrarios de revisión controlados por el llamador. No se crea una taxonomía de excepciones de concurrencia nueva y el repositorio no reintenta automáticamente tras `OptimisticConcurrencyError`: la relectura y la replanificación pertenecen a capas superiores. El bloqueo pesimista de fila y la verificación optimista de revisión son complementarios, no sustitutos.
 
-Los historiales, decisiones y resultados son append-only. Los repositorios rechazan IDs duplicados con contenido diferente. Un retry con el mismo ID y contenido canónico puede ser idempotente.
+Invariante: una mutación versionada sólo puede aplicar sobre exactamente la revisión persistida que el llamador declara haber observado.
+
+Los tres mecanismos de persistencia permanecen distintos y no se colapsan en un comportamiento genérico:
+
+```text
+APPEND-ONLY RECORD → evidencia histórica inmutable
+VERSIONED RECORD   → expected_revision + optimistic locking
+CLAIMED RECORD     → lease + row lock + validación de finalización
+```
+
+### Claims y leases
+
+`QualificationRepository` y `ReadinessRepository` comparten el mismo modelo conceptual de claim. `claim(...)` es la adquisición atómica de una propiedad temporal: crea o adquiere el claim cuando está permitido, rechaza un claim vivo incompatible con `ClaimUnavailableError` y no depende de una secuencia SELECT-then-INSERT en Python, propensa a carreras. La duración del lease es policy de la capa de servicio: el repositorio recibe `started_at`, `lease_expires_at` y `now` como valores explícitos y no decide internamente `now + 120 seconds` ni depende de un reloj de sistema implícito para la validez del lease.
+
+`require_owned_live_run_for_update(..., now)` y `require_owned_live_claim_for_update(..., now)` localizan el record reclamado exacto, adquieren el row lock necesario, verifican existencia, estado activo vigente y lease vivo en el `now` suministrado, y lo devuelven sólo si sigue siendo legítimamente finalizable. Nunca renuevan, extienden, reviven, reasignan ni recuperan silenciosamente.
+
+`complete(...)` opera sobre un claim ya validado para update, completa dentro de la misma transacción, no readquiere propiedad y admite sólo una finalización concurrente legítima.
+
+V0.1-C no incorpora heartbeat, renewal de lease, extensión, reclaim general, reconciliación automática ni una API standalone de abandono de claims expirados. Cuando el diseño committed define que `claim()` reemplaza atómicamente un lease vencido y marca el record superseded como `ABANDONED` (C3, C4), ese reemplazo permanece como parte de la operación atómica de claim; no se introduce ninguna API general de abandono ni reconciliación.
+
+Invariante: un claim concede el derecho temporal a intentar la finalización; la finalización sólo se acepta mientras el claim permanece vivo y válido dentro de la transacción que ejecuta la actualización.
+
+### Registros append-only e idempotencia
+
+Los registros de evidencia histórica son append-only: `OperationalAuditRecord`, `CapabilityAssessment`, `ProbeResult`, `ReadyGateDecision` y todo otro record vigente cuyo contrato de repositorio expone sólo semántica append/add. La escritura es sólo `INSERT`: un identificador nuevo se inserta; el mismo identificador con contenido canónico idéntico es un éxito idempotente sin segundo insert, update, mutación ni reemplazo; el mismo identificador con contenido canónico divergente produce `AppendOnlyConflictError`. Un retry idempotente nunca reescribe la fila persistida.
+
+No existe update, delete, replace, merge ni upsert para evidencia append-only: la única escritura es `INSERT` y el éxito idempotente de un retry no muta la fila existente. Los primary keys y unique constraints de la base son el mecanismo autoritativo de integridad concurrente; no se confía sólo en un SELECT previo al INSERT. Tras una colisión de unicidad el repositorio puede distinguir duplicado idéntico de divergente, pero nunca muta la fila existente. Los fallos de persistencia y de constraints se traducen a la taxonomía estable existente sin exponer SQL crudo, excepciones de driver, DSN, credenciales ni parámetros sensibles.
+
+Los inserts append-only participan en la transacción de la `OperationalUnitOfWork` que los rodea y no auto-commitean de forma independiente. Una operación atómica típica es la mutación de un `CapabilityRecord` junto con el append de su `CapabilityAssessment` y de un `OperationalAuditRecord`: si la transacción falla, todo hace rollback. Los repositorios no publican eventos externos directamente y V0.1-C no añade comportamiento de cleanup, retención, purge ni archive.
+
+`OperationalAuditRepository.query(...)` permanece de sólo lectura y conserva la semántica aprobada: los filtros se combinan con AND y el orden es determinista — `occurred_at ASC`, `audit_id ASC`. `ReadyGateDecision` es evidencia histórica inmutable; `ReadyTransitionRecord` es distinto: record versionado con optimistic locking.
+
+Invariante: un record append-only representa evidencia histórica. Una vez persistido, el repositorio no puede reinterpretarlo ni reescribirlo; el éxito idempotente de un retry con contenido idéntico no lo autoriza.
+
+### Dominio ↔ ORM
+
+Los contratos operacionales permanecen independientes de SQLAlchemy y los contratos de dominio no se convierten en modelos ORM. Existe una representación de persistencia separada en infraestructura y la dirección es `contratos de dominio → ports → adaptadores PostgreSQL → mappers explícitos → representación ORM → PostgreSQL`. Los repositorios aceptan y devuelven sólo objetos de dominio. No se filtran `Row`, entidades ORM, `Mapped(...)`, `Session`, `Connection`, `_sa_instance_state` ni proxies lazy fuera de infraestructura. Los mappers son funciones o clases explícitas, pequeñas y deterministas, consistentes con el estilo existente de repositorios; V0.1-C no construye un framework genérico de mappers.
+
+El mapping preserva la semántica exacta del dominio para UUID, enums, revisiones, timestamps, tuples, valores nullable y no nullable, campos de claim y lease, e identificadores de correlación. Los tuples contractuales siguen siendo tuples al devolverse; los enums se reconstruyen como valores de enum del dominio, nunca como strings sueltos; la semántica timezone-aware de los datetimes no se degrada silenciosamente. La lógica de mapping no decide expiración de claim, compatibilidad, autorización, renewal de lease ni policy de optimistic locking: eso pertenece a la lógica de repositorio y de servicio.
+
+Un fallo de mapping de datos persistidos a un contrato de dominio válido produce un `OperationalPersistenceError` sanitizado; nunca se exponen `ValueError`, `KeyError` ni `TypeError` crudos de infraestructura. Los objetos de dominio devueltos están completamente materializados: no existe SQL lazy posterior cuando el código de dominio o de aplicación los accede.
+
+Invariante: la persistencia puede cambiar su representación interna sin cambiar los contratos operacionales, siempre que la semántica del dominio se preserve exactamente.
 
 ## C2 — Capability Registry
 
@@ -396,7 +450,7 @@ QualificationRun
   revision: int
 ```
 
-`QualificationRunStatus` contiene `CLAIMED`, `RUNNING`, `COMPLETED`, `FAILED` y `ABANDONED`. `CLAIMED` y `RUNNING` no tienen `completed_at`; los estados terminales sí. `revision >= 1` y cada cambio de status o lease exige expected revision. Un run terminal no vuelve a estado activo.
+`QualificationRunStatus` contiene `CLAIMED`, `RUNNING`, `COMPLETED`, `FAILED` y `ABANDONED`. `CLAIMED` y `RUNNING` no tienen `completed_at`; los estados terminales sí. `revision >= 1`; cada mutación válida de status o lease avanza `revision` exactamente en uno y ocurre bajo el control transaccional del repositorio — `claim()` crea el run, `require_owned_live_run_for_update(..., now)` valida propiedad y vigencia bajo row lock y `complete(...)` finaliza en la misma transacción. Este repositorio no expone `expected_revision`: su concurrencia es transaccional con bloqueo de fila. Un run terminal no vuelve a estado activo.
 
 ### QualificationProfile y ProbeDefinition
 
@@ -557,7 +611,7 @@ El engine no mantiene una transacción PostgreSQL abierta durante la ejecución 
 3. en una segunda UoW, bloquear y verificar que `qualification_run_id` conserva el claim y que el lease sigue vigente;
 4. en esa UoW, persistir los `ProbeResult`, el assessment append-only, el record resultante y `QualificationRun(COMPLETED)`, y hacer commit;
 5. un conjunto válido de probe results cierra el run como `COMPLETED`, incluso si el assessment resulta `DEGRADED` o `UNAVAILABLE`;
-6. una excepción interna del engine o runner cierra el run como `FAILED/QUALIFICATION_FAILED` mediante una UoW corta; si PostgreSQL impide registrar ese cierre, el claim expira y la reconciliación posterior lo marca `ABANDONED`.
+6. una excepción interna del engine o runner cierra el run como `FAILED/QUALIFICATION_FAILED` mediante una UoW corta; si PostgreSQL impide registrar ese cierre, el claim expira y un `claim()` posterior lo reemplaza atómicamente marcando el run superseded `ABANDONED`.
 
 Un run que perdió su claim o cuyo lease venció no puede persistir results, assessments ni estado actual. El rollback de cualquiera de las UoW evita estados parciales dentro de esa etapa; el estado `QUALIFICATION_PENDING` visible entre etapas representa deliberadamente trabajo en curso o recuperable.
 
@@ -602,7 +656,7 @@ ReadinessEvaluationRecord
   revision: int
 ```
 
-`ReadinessEvaluationStatus` contiene `CLAIMED`, `RUNNING`, `COMPLETED`, `FAILED` y `ABANDONED`. `ReadinessEvaluationFailureCode` contiene `LEASE_EXPIRED`, `PERSISTENCE_FAILED` y `EVALUATION_FAILED`. Los estados activos no tienen `completed_at`, `report_id` ni failure code; `COMPLETED` exige los dos primeros y mantiene failure code en `None`; `FAILED` y `ABANDONED` exigen `completed_at` y failure code, y no publican un report. `revision >= 1`, cada cambio exige expected revision y un estado terminal no vuelve a estado activo.
+`ReadinessEvaluationStatus` contiene `CLAIMED`, `RUNNING`, `COMPLETED`, `FAILED` y `ABANDONED`. `ReadinessEvaluationFailureCode` contiene `LEASE_EXPIRED`, `PERSISTENCE_FAILED` y `EVALUATION_FAILED`. Los estados activos no tienen `completed_at`, `report_id` ni failure code; `COMPLETED` exige los dos primeros y mantiene failure code en `None`; `FAILED` y `ABANDONED` exigen `completed_at` y failure code, y no publican un report. `revision >= 1`; cada mutación válida avanza `revision` exactamente en uno bajo el control transaccional del repositorio — claim atómico, verificación de propiedad y vigencia bajo row lock, y `complete(...)` en la misma transacción. Este repositorio tampoco expone `expected_revision`. Un estado terminal no vuelve a estado activo.
 
 El claim de readiness usa un lease fijo de 120 seconds. Antes de persistir un report, el proceso comprueba bajo lock que conserva el mismo `readiness_run_id` y que el lease sigue vigente. Un proceso reemplazado o expirado no publica resultados tardíos. V0.1-C no incorpora distributed locks ni un subsistema de lease renewal.
 
@@ -1019,7 +1073,7 @@ Nunca se guardan texto de excepción, nombre de clase de excepción, traceback, 
 
 ### Append-only
 
-`OperationalAuditRecord` es inmutable después de su creación. `OperationalAuditRepository` (Tasks 12–13) expone semántica equivalente a `append`, `get` y query/list tipada; no expone semántica equivalente a `update`, `delete`, `replace` ni `upsert`. Un retry con el mismo `audit_id` y contenido canónico idéntico puede ser idempotente; contenido divergente con el mismo ID se rechaza. El repositorio no se implementa en Task 5: aquí sólo se fija el contrato y su semántica de escritura.
+`OperationalAuditRecord` es inmutable después de su creación. `OperationalAuditRepository` (Tasks 12–13) expone semántica equivalente a `append`, `get` y query/list tipada; no expone semántica equivalente a `update`, `delete`, `replace` ni `upsert`. Un retry con el mismo `audit_id` y contenido canónico idéntico es un éxito idempotente: no hay segundo insert, update, mutación ni reemplazo de la fila persistida. Contenido canónico divergente con el mismo ID produce `AppendOnlyConflictError`. El repositorio no se implementa en Task 5: aquí sólo se fija el contrato y su semántica de escritura.
 
 ### Consumidores en V0.1-C
 
@@ -1032,8 +1086,8 @@ Los puertos mínimos son:
 
 - `CapabilityRepository`: get/list/upsert con expected revision y clear revocation;
 - `CapabilityObservationIngestor`: mapping determinista desde `LocalRuntimeSnapshot` a records operacionales;
-- `QualificationRepository`: claims y runs versionados; results y assessments append-only;
-- `ReadinessRepository`: evaluation claims versionados; reports, checks y evidence append-only;
+- `QualificationRepository`: claims con lease y runs mutados bajo row lock con revision, sin `expected_revision` en su contrato; results y assessments append-only;
+- `ReadinessRepository`: evaluation claims con lease y evaluaciones mutadas bajo row lock con revision, sin `expected_revision` en su contrato; reports, checks y evidence append-only;
 - `ReadyGateRepository`: decisions append-only y transition records versionados;
 - `OperationalAuditRepository`: incidentes sanitizados append-only;
 - `OperationalUnitOfWorkFactory`: una UoW nueva por operación;
