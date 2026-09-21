@@ -89,6 +89,8 @@ class ReadinessRepository(Protocol):
         system_identity_id: UUID,
         worker_id: UUID,
         evaluation_id: UUID,
+        operational_profile_id: str,
+        operational_profile_version: str,
         started_at: datetime,
         lease_expires_at: datetime,
     ) -> ReadinessEvaluationRecord: ...

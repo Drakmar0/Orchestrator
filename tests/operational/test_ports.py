@@ -56,6 +56,8 @@ REPORT_ID = UUID("00000000-0000-0000-0000-000000000203")
 CAPABILITY_ID = "runtime.python"
 PROVIDER = "sha256:" + "a" * 64
 PROFILE_VERSION = "qualification-profile-v2"
+READINESS_PROFILE_ID = "x13-windows-local-v0.1-c"
+READINESS_PROFILE_VERSION = "  operational-profile-v3  "
 
 
 def make_record(revision: int = 1) -> CapabilityRecord:
@@ -100,11 +102,17 @@ def make_run(lease: datetime, profile_version: str) -> QualificationRun:
     )
 
 
-def make_evaluation(lease: datetime) -> ReadinessEvaluationRecord:
+def make_evaluation(
+    lease: datetime,
+    operational_profile_id: str = READINESS_PROFILE_ID,
+    operational_profile_version: str = READINESS_PROFILE_VERSION,
+) -> ReadinessEvaluationRecord:
     return ReadinessEvaluationRecord.model_construct(
         readiness_run_id=EVALUATION_ID,
         system_identity_id=SYSTEM_ID,
         worker_id=WORKER_ID,
+        operational_profile_id=operational_profile_id,
+        operational_profile_version=operational_profile_version,
         started_at=NOW,
         lease_expires_at=lease,
         revision=1,
@@ -207,11 +215,24 @@ class FakeReadinessRepository:
         self.reports: tuple[OperationalReadinessReport, ...] = ()
         self.checks: tuple[tuple[UUID, tuple[ReadinessCheck, ...]], ...] = ()
 
-    def claim(self, system_identity_id: UUID, worker_id: UUID, evaluation_id: UUID, started_at: datetime, lease_expires_at: datetime) -> ReadinessEvaluationRecord:
+    def claim(
+        self,
+        system_identity_id: UUID,
+        worker_id: UUID,
+        evaluation_id: UUID,
+        operational_profile_id: str,
+        operational_profile_version: str,
+        started_at: datetime,
+        lease_expires_at: datetime,
+    ) -> ReadinessEvaluationRecord:
         del system_identity_id, worker_id, evaluation_id, started_at
         if self.evaluation is not None:
             raise ClaimUnavailableError("readiness already claimed")
-        self.evaluation = make_evaluation(lease_expires_at)
+        self.evaluation = make_evaluation(
+            lease_expires_at,
+            operational_profile_id,
+            operational_profile_version,
+        )
         return self.evaluation
 
     def require_owned_live_claim_for_update(self, evaluation_id: UUID, now: datetime) -> ReadinessEvaluationRecord:
@@ -374,6 +395,35 @@ def test_repository_protocols_expose_only_approved_methods() -> None:
     assert method_names(OperationalAuditRepository) == {"append", "get", "query"}
 
 
+def test_readiness_claim_requires_explicit_operational_profile_identity() -> None:
+    signature = inspect.signature(ReadinessRepository.claim)
+    assert tuple(signature.parameters) == (
+        "self",
+        "system_identity_id",
+        "worker_id",
+        "evaluation_id",
+        "operational_profile_id",
+        "operational_profile_version",
+        "started_at",
+        "lease_expires_at",
+    )
+    assert get_type_hints(ReadinessRepository.claim) == {
+        "system_identity_id": UUID,
+        "worker_id": UUID,
+        "evaluation_id": UUID,
+        "operational_profile_id": str,
+        "operational_profile_version": str,
+        "started_at": datetime,
+        "lease_expires_at": datetime,
+        "return": ReadinessEvaluationRecord,
+    }
+    assert all(
+        parameter.default is inspect.Parameter.empty
+        for name, parameter in signature.parameters.items()
+        if name != "self"
+    )
+
+
 def test_repository_protocol_signatures_use_existing_contracts() -> None:
     assert get_type_hints(QualificationRepository.add_results)["results"] == tuple[ProbeResult, ...]
     assert get_type_hints(QualificationRepository.complete)["run"] is QualificationRun
@@ -404,7 +454,9 @@ def test_repository_protocol_signatures_use_existing_contracts() -> None:
 
     readiness_claim = inspect.signature(ReadinessRepository.claim).parameters
     assert tuple(readiness_claim) == (
-        "self", "system_identity_id", "worker_id", "evaluation_id", "started_at", "lease_expires_at",
+        "self", "system_identity_id", "worker_id", "evaluation_id",
+        "operational_profile_id", "operational_profile_version",
+        "started_at", "lease_expires_at",
     )
     assert "now" not in readiness_claim
     assert readiness_claim["started_at"].default is inspect.Parameter.empty
@@ -463,7 +515,13 @@ def test_qualification_claim_persists_service_supplied_120_second_lease() -> Non
 
 def test_readiness_claim_persists_service_supplied_120_second_lease() -> None:
     repository = FakeReadinessRepository()
-    evaluation = repository.claim(SYSTEM_ID, WORKER_ID, EVALUATION_ID, NOW, NOW + timedelta(seconds=120))
+    evaluation = repository.claim(
+        SYSTEM_ID, WORKER_ID, EVALUATION_ID,
+        READINESS_PROFILE_ID, READINESS_PROFILE_VERSION,
+        NOW, NOW + timedelta(seconds=120),
+    )
+    assert evaluation.operational_profile_id == READINESS_PROFILE_ID
+    assert evaluation.operational_profile_version == READINESS_PROFILE_VERSION
     assert evaluation.lease_expires_at - evaluation.started_at == timedelta(seconds=120)
     assert repository.require_owned_live_claim_for_update(EVALUATION_ID, NOW) is evaluation
 
@@ -489,7 +547,11 @@ def test_repository_fakes_exercise_existing_domain_contracts() -> None:
     qualifications.add_assessment(make_assessment())
     assert qualifications.complete(run, (result,)) is run
     readiness = FakeReadinessRepository()
-    evaluation = readiness.claim(SYSTEM_ID, WORKER_ID, EVALUATION_ID, NOW, NOW + timedelta(seconds=120))
+    evaluation = readiness.claim(
+        SYSTEM_ID, WORKER_ID, EVALUATION_ID,
+        READINESS_PROFILE_ID, READINESS_PROFILE_VERSION,
+        NOW, NOW + timedelta(seconds=120),
+    )
     report = make_report()
     readiness.add_report(report)
     readiness.add_checks(REPORT_ID, ())

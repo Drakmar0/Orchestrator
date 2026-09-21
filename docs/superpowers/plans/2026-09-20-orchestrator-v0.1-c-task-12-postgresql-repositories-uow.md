@@ -19,6 +19,8 @@
 - Repositories accept and return domain contracts only. Never expose ORM rows, `Session`, `Connection`, SQLAlchemy results, or lazy proxies.
 - Use the committed explicit mappers. Mapping failures become sanitized `OperationalPersistenceError`.
 - `claim(...)` receives no `now`; incoming `started_at` is the acquisition-time liveness instant.
+- `ReadinessRepository.claim(system_identity_id, worker_id, evaluation_id, operational_profile_id, operational_profile_version, started_at, lease_expires_at)` receives both profile values explicitly from orchestration and persists them verbatim; no repository default, lookup, derivation, or normalization is allowed.
+- Readiness claims serialize by `(system_identity_id, worker_id)` in one UoW: `INSERT ... ON CONFLICT DO NOTHING` into infrastructure-only `readiness_claim_locks`, then `SELECT ... FOR UPDATE` of that exact row before evaluating or inserting a readiness run. This coordination table has only two non-null UUID columns forming its composite primary key. The caller does not pre-lock.
 - `SqlQualificationRepository.claim()` itself serializes by `CapabilityKey`: lock the parent `CapabilityRecordRow` selected by `(worker_id, capability_id, provider_reference)` with `FOR UPDATE` before inspecting or inserting any `QualificationRunRow`, even if no active run exists. The caller supplies no pre-lock. A missing parent raises sanitized `OperationalPersistenceError` and inserts no run.
 - Existing lease `> started_at` is live; existing lease `<= started_at` is expired and may be replaced as `ABANDONED`.
 - `require_owned_live_*_for_update(..., now)` keeps explicit `now`, obtains a row lock, and rejects missing, replaced, terminal, or expired ownership.
@@ -222,6 +224,7 @@ git commit -m "feat: persist qualification claims"
 **Interfaces:**
 - Consumes: readiness contracts, rows, and mappers.
 - Produces: `SqlReadinessRepository.claim`, `require_owned_live_claim_for_update`, `add_report`, `add_checks`, `complete`, `get`, `exists`.
+- The exact claim argument order is `system_identity_id, worker_id, evaluation_id, operational_profile_id, operational_profile_version, started_at, lease_expires_at`; the selected profile belongs to orchestration, not this repository. Claim first ensures and locks the `(system_identity_id, worker_id)` coordination row, then inspects the active evaluation under the same transaction. An existing lease `> started_at` rejects; `<= started_at` abandons and replaces. No implicit clock or caller-side lock.
 
 - [ ] **Step 1: Write readiness RED tests**
 
