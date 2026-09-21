@@ -73,6 +73,7 @@ _ASSESSMENT_CONTENT_CONFLICT = "capability assessment content conflict"
 
 _QUALIFICATION_CLAIM_UNAVAILABLE = "qualification claim unavailable"
 _QUALIFICATION_READ_FAILED = "qualification run read failed"
+_QUALIFICATION_CAPABILITY_NOT_FOUND = "qualification capability record not found"
 _QUALIFICATION_MAPPING_FAILED = "qualification run mapping failed"
 _QUALIFICATION_WRITE_FAILED = "qualification run write failed"
 _QUALIFICATION_REVISION_CHANGED = "qualification revision changed"
@@ -443,8 +444,9 @@ class SqlQualificationRepository:
     """PostgreSQL adapter for the committed ``QualificationRepository`` port.
 
     The adapter holds only the session injected by the operational unit of
-    work. Claim acquisition locks the active claim of the composite identity,
-    decides liveness from the incoming ``started_at`` alone — replacing an
+    work. Claim acquisition first locks the parent capability of the composite
+    identity, then inspects the active claim and decides liveness from the
+    incoming ``started_at`` alone — replacing an
     expired claim and marking the superseded run as ``ABANDONED`` — and
     persists the supplied ``profile_version`` verbatim without ever reading a
     clock. Ownership verification locks the exact run and rejects missing,
@@ -464,6 +466,13 @@ class SqlQualificationRepository:
         started_at: datetime,
         lease_expires_at: datetime,
     ) -> QualificationRun:
+        capability = _fetch_row(
+            _QUALIFICATION_READ_FAILED,
+            self._session,
+            _capability_by_key(key).with_for_update(),
+        )
+        if capability is None:
+            raise OperationalPersistenceError(_QUALIFICATION_CAPABILITY_NOT_FOUND)
         existing = _fetch_row(
             _QUALIFICATION_READ_FAILED,
             self._session,

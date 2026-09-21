@@ -19,6 +19,7 @@
 - Repositories accept and return domain contracts only. Never expose ORM rows, `Session`, `Connection`, SQLAlchemy results, or lazy proxies.
 - Use the committed explicit mappers. Mapping failures become sanitized `OperationalPersistenceError`.
 - `claim(...)` receives no `now`; incoming `started_at` is the acquisition-time liveness instant.
+- `SqlQualificationRepository.claim()` itself serializes by `CapabilityKey`: lock the parent `CapabilityRecordRow` selected by `(worker_id, capability_id, provider_reference)` with `FOR UPDATE` before inspecting or inserting any `QualificationRunRow`, even if no active run exists. The caller supplies no pre-lock. A missing parent raises sanitized `OperationalPersistenceError` and inserts no run.
 - Existing lease `> started_at` is live; existing lease `<= started_at` is expired and may be replaced as `ABANDONED`.
 - `require_owned_live_*_for_update(..., now)` keeps explicit `now`, obtains a row lock, and rejects missing, replaced, terminal, or expired ownership.
 - No heartbeat, renewal, extension, general reclaim, standalone abandon, or background reconciliation API.
@@ -182,6 +183,9 @@ Also test no hidden clock, missing/wrong/terminal claim, live ownership, exact c
 - [ ] **Step 3: Implement claim operations**
 
 ```python
+capability = _fetch_row(_QUALIFICATION_READ_FAILED, self._session, _capability_by_key(key).with_for_update())
+if capability is None:
+    raise OperationalPersistenceError("qualification capability record not found")
 existing = self._session.scalar(_active_qualification_for_key(key).with_for_update())
 if existing is not None and existing.lease_expires_at > started_at:
     raise ClaimUnavailableError("qualification claim unavailable")

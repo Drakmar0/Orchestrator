@@ -1112,13 +1112,47 @@ def claim_key_and_lease(
     )
 
 
+def test_qualification_claim_locks_parent_before_searching_for_active_run() -> None:
+    """The repository itself serializes the empty-run case by CapabilityKey."""
+    session = RecordingSession(scalar_results=(ROW_A, None))
+
+    claimed = claim_key_and_lease(qualification_repository(session))
+
+    assert claimed.qualification_run_id == CLAIM_RUN_ID
+    assert len(session.scalar_statements) == 2
+    parent, active = session.scalar_statements
+    assert parent.column_descriptions[0]["entity"] is CapabilityRecordRow
+    assert parent._for_update_arg is not None
+    assert where_values(parent) == {
+        "worker_id": WORKER_ID,
+        "capability_id": CAPABILITY_ID_A,
+        "provider_reference": PROVIDER_A,
+    }
+    assert active.column_descriptions[0]["entity"] is QualificationRunRow
+    assert active._for_update_arg is not None
+    assert session.statements[:2] == [parent, active]
+    assert len(session.added) == 1
+
+
+def test_qualification_claim_missing_parent_fails_before_inserting_run() -> None:
+    session = RecordingSession(scalar_results=(None,))
+
+    with pytest.raises(OperationalPersistenceError) as captured:
+        claim_key_and_lease(qualification_repository(session))
+
+    assert str(captured.value) == "qualification capability record not found"
+    assert len(session.scalar_statements) == 1
+    assert session.scalar_statements[0]._for_update_arg is not None
+    assert session.added == []
+
+
 def test_qualification_claim_uses_incoming_started_at_at_both_lease_boundaries(
 ) -> None:
     """A lease strictly beyond the incoming start is live; equality replaces."""
     live_row = QualificationRunMapper.to_row(
         existing_claim(lease_expires_at=STARTED_AT + timedelta(seconds=1)),
     )
-    live_session = RecordingSession(scalar_results=(live_row,))
+    live_session = RecordingSession(scalar_results=(ROW_A, live_row))
     live_row_before = row_values(live_row)
 
     with pytest.raises(ClaimUnavailableError) as captured:
@@ -1133,7 +1167,7 @@ def test_qualification_claim_uses_incoming_started_at_at_both_lease_boundaries(
     expired_row = QualificationRunMapper.to_row(
         existing_claim(lease_expires_at=STARTED_AT),
     )
-    expired_session = RecordingSession(scalar_results=(expired_row,))
+    expired_session = RecordingSession(scalar_results=(ROW_A, expired_row))
 
     claimed = claim_key_and_lease(qualification_repository(expired_session))
 
@@ -1160,7 +1194,7 @@ def test_qualification_claim_replaces_a_claim_expired_before_the_incoming_start(
     expired_row = QualificationRunMapper.to_row(
         existing_claim(lease_expires_at=STARTED_AT - timedelta(seconds=1)),
     )
-    session = RecordingSession(scalar_results=(expired_row,))
+    session = RecordingSession(scalar_results=(ROW_A, expired_row))
 
     claimed = claim_key_and_lease(qualification_repository(session))
 
@@ -1175,34 +1209,37 @@ def test_qualification_claim_replaces_under_the_same_locked_session() -> None:
     expired_row = QualificationRunMapper.to_row(
         existing_claim(lease_expires_at=STARTED_AT),
     )
-    session = RecordingSession(scalar_results=(expired_row,))
+    session = RecordingSession(scalar_results=(ROW_A, expired_row))
 
     claim_key_and_lease(qualification_repository(session))
 
-    assert len(session.scalar_statements) == 1
-    assert session.scalar_statements[0]._for_update_arg is not None
+    assert len(session.scalar_statements) == 2
+    assert all(
+        statement._for_update_arg is not None
+        for statement in session.scalar_statements
+    )
     assert len(session.added) == 1
     assert session.statements[0] is session.scalar_statements[0]
 
 
 def test_qualification_claim_stages_the_exact_new_run_without_a_prior_claim(
 ) -> None:
-    session = RecordingSession(scalar_results=(None,))
+    session = RecordingSession(scalar_results=(ROW_A, None))
 
     claimed = claim_key_and_lease(qualification_repository(session))
 
     assert claimed == qualification_run(run_id=CLAIM_RUN_ID)
     assert claimed_row(session) == expected_claim_row_values()
     assert session.deleted == []
-    assert statement_kinds(session) == ["select"]
+    assert statement_kinds(session) == ["select", "select"]
     assert_no_transaction_control(session)
 
 
 def test_qualification_claim_persists_the_engine_selected_profile_version(
 ) -> None:
     engineered = "  Operational-Profile 2026.09.20  "
-    first = RecordingSession(scalar_results=(None,))
-    second = RecordingSession(scalar_results=(None,))
+    first = RecordingSession(scalar_results=(ROW_A, None))
+    second = RecordingSession(scalar_results=(ROW_A, None))
 
     first_claim = claim_key_and_lease(
         qualification_repository(first),
@@ -1218,17 +1255,17 @@ def test_qualification_claim_persists_the_engine_selected_profile_version(
     assert claimed_row(first)["profile_version"] == engineered
     assert claimed_row(second)["profile_version"] == OTHER_PROFILE_VERSION
     assert first_claim.profile_version != second_claim.profile_version
-    assert len(first.scalar_statements) == 1
-    assert len(second.scalar_statements) == 1
+    assert len(first.scalar_statements) == 2
+    assert len(second.scalar_statements) == 2
 
 
 def test_qualification_claim_pins_the_active_claim_of_the_composite_key(
 ) -> None:
-    session = RecordingSession(scalar_results=(None,))
+    session = RecordingSession(scalar_results=(ROW_A, None))
 
     claim_key_and_lease(qualification_repository(session))
 
-    criteria = where_values(session.scalar_statements[0])
+    criteria = where_values(session.scalar_statements[1])
     assert set(criteria) == {
         "worker_id",
         "capability_id",
@@ -1242,12 +1279,12 @@ def test_qualification_claim_pins_the_active_claim_of_the_composite_key(
         QualificationRunStatus.CLAIMED,
         QualificationRunStatus.RUNNING,
     )
-    assert session.scalar_statements[0]._for_update_arg is not None
+    assert session.scalar_statements[1]._for_update_arg is not None
 
 
 def test_qualification_claim_delegates_run_shape_validation_to_the_contract(
 ) -> None:
-    session = RecordingSession(scalar_results=(None,))
+    session = RecordingSession(scalar_results=(ROW_A, None))
 
     with pytest.raises(ValidationError):
         qualification_repository(session).claim(
@@ -1266,7 +1303,7 @@ def test_qualification_claim_maps_the_new_run_through_the_explicit_mapper(
 ) -> None:
     mapped: list[object] = []
     patch_mapper(monkeypatch, QualificationRunMapper, "to_row", mapped)
-    session = RecordingSession(scalar_results=(None,))
+    session = RecordingSession(scalar_results=(ROW_A, None))
 
     claimed = claim_key_and_lease(qualification_repository(session))
 
@@ -1282,7 +1319,7 @@ def test_qualification_claim_uses_no_clock_beyond_the_incoming_started_at(
     expires = started + timedelta(seconds=120)
     superseded = existing_claim(lease_expires_at=started)
     superseded_row = QualificationRunMapper.to_row(superseded)
-    session = RecordingSession(scalar_results=(superseded_row,))
+    session = RecordingSession(scalar_results=(ROW_A, superseded_row))
 
     claimed = qualification_repository(session).claim(
         QUALIFICATION_KEY,
@@ -1843,7 +1880,7 @@ def test_qualification_claim_read_failures_are_sanitized(
 
 def test_qualification_claim_write_failures_are_sanitized() -> None:
     session = RecordingSession(
-        scalar_results=(None,),
+        scalar_results=(ROW_A, None),
         failure=RuntimeError(DRIVER_TEXT),
         failure_methods=("add",),
     )
@@ -1867,7 +1904,7 @@ def test_qualification_claim_mapping_failures_are_sanitized(
         "to_row",
         staticmethod(failing_to_row),
     )
-    session = RecordingSession(scalar_results=(None,))
+    session = RecordingSession(scalar_results=(ROW_A, None))
 
     with pytest.raises(OperationalPersistenceError) as captured:
         claim_key_and_lease(qualification_repository(session))

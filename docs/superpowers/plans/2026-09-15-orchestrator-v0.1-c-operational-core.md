@@ -2355,6 +2355,13 @@ def test_real_postgresql_migration_uow_concurrency_and_rollback(postgres_dsn) ->
 
 The fixture creates an isolated schema/database namespace and cleans it without logging the DSN. RED must reflect missing or incorrect real adapter behavior, never SQLite success.
 
+The `postgres_integration` concurrency gate must also include these two named tests against real PostgreSQL transactions and two independent sessions (never SQLite):
+
+- `test_concurrent_claims_with_no_existing_run_create_exactly_one_active_run`: start with one `CapabilityRecord` and no active run; concurrently call `claim()` for the same `CapabilityKey` with distinct run IDs and overlapping live leases. One transaction creates and commits the run; the other waits on the parent `CapabilityRecordRow FOR UPDATE` lock, then observes the live run and receives `ClaimUnavailableError`. Exactly one active run persists.
+- `test_concurrent_claims_replacing_expired_run_create_exactly_one_new_active_run`: start with one `CapabilityRecord` and one expired run; concurrently claim with distinct new run IDs. The old run becomes `ABANDONED` exactly once; one new active run persists; the competing claim waits, observes it, and receives `ClaimUnavailableError`.
+
+Session doubles in Task 12 verify lock request and ordering only; they are not proof of PostgreSQL concurrency behavior.
+
 - [ ] **Step 2: Write Two-Boot READY and failure-injection tests before fixes**
 
 ```python
