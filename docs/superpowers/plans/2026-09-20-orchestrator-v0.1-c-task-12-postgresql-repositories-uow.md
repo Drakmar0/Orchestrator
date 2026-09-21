@@ -2,9 +2,9 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Implement the five PostgreSQL operational repository adapters and one SQLAlchemy operational unit of work behind the committed V0.1-C ports, without exposing infrastructure types, secrets, migration behavior, or Task 13 semantics.
+**Goal:** Implement the five PostgreSQL operational repository adapters and one SQLAlchemy operational unit of work behind the committed V0.1-C ports, without exposing infrastructure types, secrets, or migration behavior, and without implementing Task 13 adversarial/concurrent verification.
 
-**Architecture:** Every repository receives the single SQLAlchemy `Session` owned by `SqlAlchemyOperationalUnitOfWork` and maps only through the explicit Task 9 mappers. Task 12 establishes repository wiring, claim and lease behavior, explicit readiness associations, deterministic reads, sanitized infrastructure boundaries, and transaction ownership with session doubles. Task 13 retains exhaustive compare-and-swap and canonical append-only retry behavior; real PostgreSQL concurrency proof remains an integration gate.
+**Architecture:** Every repository receives the single SQLAlchemy `Session` owned by `SqlAlchemyOperationalUnitOfWork` and maps only through the explicit Task 9 mappers. Task 12 establishes the complete deterministic public contract with session doubles: repository wiring, claim and lease behavior, explicit readiness associations, revision-conditioned updates, canonical append-only retries, deterministic reads, sanitized infrastructure boundaries, and transaction ownership. Task 13 adds adversarial and concurrent verification of that already-complete contract; real PostgreSQL contention remains an integration gate.
 
 **Tech Stack:** Python 3.14.x, SQLAlchemy 2.x, Psycopg 3, PostgreSQL, Pydantic 2.13.5, pytest 9.1.1, PowerShell.
 
@@ -32,11 +32,11 @@
 
 ## Review Focus
 
-1. **Claim boundary and hidden time:** Task 2 test `test_qualification_claim_uses_incoming_started_at_at_both_lease_boundaries` proves `>` rejects, `<=` replaces, and no clock is consulted.
-2. **Readiness association ambiguity:** Task 3 test `test_readiness_report_owns_evidence_and_checks_require_explicit_report_id` proves relationships never depend on call order or repository-local state.
-3. **Persisted-data corruption and sensitive errors:** Task 7 test `test_mapper_failure_is_sanitized_without_sql_dsn_or_credentials` proves malformed rows cannot leak infrastructure material.
+1. **Stale revision and silent overwrite:** Task 1 test `test_capability_put_zero_rows_raises_without_retry_or_overwrite` and the equivalent Task 4 transition test prove zero affected rows raise `OptimisticConcurrencyError`, exactly one statement is attempted, and a successful update advances revision by exactly one.
+2. **Canonical append equivalence and divergence:** Task 5 test `test_audit_append_identical_retry_is_noop_and_divergent_retry_conflicts`, plus the same three-case matrix for every append-only method owned by Tasks 1–4, proves new-ID insert, identical retry without mutation, and divergent same-ID `AppendOnlyConflictError`.
+3. **Claim lease boundary and hidden time:** Task 2 test `test_qualification_claim_uses_incoming_started_at_at_both_lease_boundaries` proves `>` rejects, `<=` replaces, and no clock is consulted; Task 3 applies the same rule to readiness.
 4. **Partial transaction after commit failure:** Task 6 test `test_commit_failure_rolls_back_closes_and_raises_sanitized_error` proves rollback and close after a failed shared transaction.
-5. **Audit determinism under tied timestamps:** Task 5 test `test_audit_query_combines_filters_and_orders_ties_by_audit_id` proves AND filters and `occurred_at ASC, audit_id ASC`.
+5. **Mapping and persistence sanitization:** Task 7 test `test_mapper_failure_is_sanitized_without_sql_dsn_or_credentials` proves malformed rows and persistence failures cannot leak SQL, DSNs, credentials, driver exceptions, or sensitive parameters.
 
 ---
 
@@ -61,9 +61,9 @@ If implementation requires any spec, master plan, port, mapper, model, migration
 
 ## Test Boundary
 
-Session doubles verify mapper selection, predicates, ordering, requested row locks, claim decisions, explicit report association, one shared session, transaction calls, sanitization, and absence of forbidden behavior. They do not prove PostgreSQL lock scheduling, isolation, uniqueness races, affected-row concurrency, or driver-specific exceptions.
+Session doubles verify mapper selection, predicates, ordering, requested row locks, claim decisions, explicit report association, deterministic affected-row handling, exact revision progression, canonical append-only equivalence/divergence, one shared session, transaction calls, sanitization, and absence of forbidden behavior. They do not prove PostgreSQL lock scheduling, isolation, uniqueness races, real competing-writer interleavings, or driver-specific constraint timing.
 
-Task 12 adds no Docker, PostgreSQL fixture, SQLite, or integration harness. Real PostgreSQL tests remain `postgres_integration` and later prove competing claims, `FOR UPDATE`, revision-conditioned affected rows, duplicate races, and transaction durability.
+Task 12 adds no Docker, PostgreSQL fixture, SQLite, or integration harness. Task 13 and the `postgres_integration` gate later stress the same contract with competing claims, `FOR UPDATE`, two writers, uniqueness races, concurrent identical/divergent retries, timing/interleavings, and transaction durability; they do not define the deterministic semantics for the first time.
 
 ## Task 1: Capability Repository and Shared Adapter Boundary
 
@@ -91,7 +91,7 @@ def test_capability_require_for_update_requests_row_lock() -> None:
     assert session.last_statement._for_update_arg is not None
 ```
 
-Also pin composite-key predicates, `get -> None`, stable missing-record error, explicit mapper calls, `session.add` for new records/assessments, no commit, domain return types, and successful `put` statement shape with expected-revision predicate and exact `revision + 1`. Stale-row behavior remains Task 13.
+Also pin composite-key predicates, `get -> None`, stable missing-record error, explicit mapper calls, `session.add` for new records/assessments, no commit, and domain return types. For `put`, test a successful expected-revision update advances exactly to `expected_revision + 1`; zero affected rows raise `OptimisticConcurrencyError`; neither path retries, silently overwrites, nor accepts an arbitrary revision jump. For append-only `add_assessment`, test the full deterministic matrix: a new ID inserts once, an identical canonical retry succeeds without a second insert or mutation, and divergent content with the same ID raises `AppendOnlyConflictError` while the existing row remains unchanged.
 
 - [ ] **Step 2: Run RED**
 
@@ -117,7 +117,7 @@ class SqlCapabilityRepository:
         )
 ```
 
-`require_for_update` adds `with_for_update()`. `list_current` orders `capability_id ASC, provider_reference ASC`. Helpers translate unexpected SQLAlchemy/driver or mapping failures to stable messages with `from None`, while preserving typed persistence errors. Repositories never commit.
+`require_for_update` adds `with_for_update()`. `list_current` orders `capability_id ASC, provider_reference ASC`. `put` uses one revision-conditioned `UPDATE`; rowcount `1` returns revision `expected_revision + 1`, while rowcount `0` raises `OptimisticConcurrencyError` without retry or mutation. `add_assessment` compares canonical domain content for an existing ID and never updates or replaces that row. Helpers translate unexpected SQLAlchemy/driver or mapping failures to stable messages with `from None`, while preserving typed persistence errors. Repositories never commit.
 
 - [ ] **Step 4: Run GREEN and regressions**
 
@@ -167,7 +167,7 @@ def test_owned_live_run_locks_and_rejects_expiry_equality() -> None:
     assert repository.session.last_statement._for_update_arg is not None
 ```
 
-Also test no hidden clock, missing/wrong/terminal claim, live ownership, exact creation values, `revision=1`, replacement under one session, tuple results, assessment mapper, completion, no expected-revision parameter, no renew method, and no auto-commit.
+Also test no hidden clock, missing/wrong/terminal claim, live ownership, exact creation values, `revision=1`, replacement under one session, tuple results, assessment mapper, completion, no expected-revision parameter, no renew method, and no auto-commit. Apply the append-only three-case matrix independently to `add_results` (for every `ProbeResult` ID) and `add_assessment`: new IDs insert once; identical canonical retries are no-ops; divergent same-ID retries raise `AppendOnlyConflictError`; no existing result or assessment is updated, deleted, or replaced.
 
 - [ ] **Step 2: Run RED**
 
@@ -186,7 +186,7 @@ if existing is not None:
 self._session.add(QualificationRunMapper.to_row(new_claim))
 ```
 
-Only incoming `started_at` decides acquisition liveness. The later ownership method uses explicit `now`. `complete` updates the already locked/validated run in the caller transaction and never renews, reacquires, or commits.
+Only incoming `started_at` decides acquisition liveness. The later ownership method uses explicit `now`. `complete` updates the already locked/validated run in the caller transaction and never renews, reacquires, or commits. Result and assessment inserts use canonical equality for deterministic idempotent retries and raise `AppendOnlyConflictError` on same-ID divergence without mutating the persisted row.
 
 - [ ] **Step 4: Run GREEN and regressions**
 
@@ -227,7 +227,7 @@ def test_readiness_report_owns_evidence_and_checks_require_explicit_report_id() 
     assert not hasattr(repository, "_current_report_id")
 ```
 
-Also test claim `>`/`<=` boundaries, pair predicates, no hidden clock, locked ownership at equality, missing/replaced/terminal rejection, `get` loading checks by `check_id ASC`, `exists`, full materialization after close, no `add_evidence`, explicit child association, complete linking report ID, and no auto-commit.
+Also test claim `>`/`<=` boundaries, pair predicates, no hidden clock, locked ownership at equality, missing/replaced/terminal rejection, `get` loading checks by `check_id ASC`, `exists`, full materialization after close, no `add_evidence`, explicit child association, complete linking report ID, and no auto-commit. Apply the append-only three-case matrix independently to `add_report` and every `(report_id, check_id)` written by `add_checks`: a new identity inserts once, an identical canonical retry is a no-op, divergent content under the same identity raises `AppendOnlyConflictError`, and the persisted report/check remains unchanged.
 
 - [ ] **Step 2: Run RED**
 
@@ -249,7 +249,7 @@ def add_checks(self, report_id: UUID, checks: tuple[ReadinessCheck, ...]) -> Non
     )
 ```
 
-Do not insert checks from `add_report`; evidence stays on the report row. `get` loads and maps report plus checks before returning. Claim behavior mirrors qualification.
+Do not insert checks from `add_report`; evidence stays on the report row. `get` loads and maps report plus checks before returning. Report and check retries compare canonical persisted content and never update, replace, or delete existing evidence. Claim behavior mirrors qualification.
 
 - [ ] **Step 4: Run GREEN and regressions**
 
@@ -278,7 +278,7 @@ git commit -m "feat: persist readiness claims and reports"
 - Consumes: ready-gate contracts, rows, and mappers.
 - Produces: all seven committed `ReadyGateRepository` methods.
 
-- [ ] **Step 1: Write RED tests** for decision/transition insert/get, missing `require`, pending filters, `created_at ASC, transition_id ASC`, mapper materialization, no auto-commit, and successful transition update statement with expected revision and exact increment.
+- [ ] **Step 1: Write RED tests** for decision/transition insert/get, missing `require`, pending filters, `created_at ASC, transition_id ASC`, mapper materialization, no auto-commit, and the complete deterministic contracts: `add_decision` uses the append-only three-case matrix; successful `put_transition` advances exactly to `expected_revision + 1`; zero affected rows raise `OptimisticConcurrencyError`; no update retries, overwrites silently, or permits an arbitrary revision jump.
 
 ```python
 def test_pending_transitions_are_deterministically_ordered() -> None:
@@ -286,7 +286,7 @@ def test_pending_transitions_are_deterministically_ordered() -> None:
     assert repository.list_pending(SYSTEM_ID, WORKER_ID) == (TRANSITION_A, TRANSITION_B)
 ```
 
-Duplicate decisions, stale revisions, and divergent retries remain Task 13.
+Task 12 proves decision duplicates and stale revisions deterministically with session doubles. Task 13 retains only concurrent duplicate races, two-writer contention, and adversarial interleavings.
 
 - [ ] **Step 2: Run RED**
 
@@ -321,7 +321,7 @@ def list_pending(
     return tuple(ReadyTransitionRecordMapper.from_row(row) for row in self._session.scalars(statement))
 ```
 
-Use explicit mapper-based reads/inserts and a revision-conditioned successful update. Do not add gate policy, runtime transitions, events, or retries.
+Use explicit mapper-based reads/inserts and one revision-conditioned transition update. Rowcount `1` returns revision `expected_revision + 1`; rowcount `0` raises `OptimisticConcurrencyError` without retry. Decision retries compare canonical domain content: identical content is a no-op and divergent same-ID content raises `AppendOnlyConflictError` without mutation. Do not add gate policy, runtime transitions, events, or automatic retries.
 
 - [ ] **Step 4: Run GREEN and regressions**
 
@@ -366,7 +366,7 @@ def test_audit_query_combines_filters_and_orders_ties_by_audit_id() -> None:
     assert repository.session.ordering == ("occurred_at ASC", "audit_id ASC")
 ```
 
-Also test empty tuple, omitted `None` filters, append uses `session.add` without commit/update/delete, get or `None`, closed enums, and fully materialized domain objects. Canonical duplicate behavior remains Task 13.
+Also test empty tuple, omitted `None` filters, get or `None`, closed enums, and fully materialized domain objects. `append` must pass the complete deterministic matrix: a new `audit_id` inserts once; an identical canonical retry succeeds without another insert, update, delete, replacement, or mutation; divergent content with the same ID raises `AppendOnlyConflictError`; the original row remains unchanged.
 
 - [ ] **Step 2: Run RED**
 
@@ -386,6 +386,8 @@ statement = statement.order_by(
 )
 return tuple(OperationalAuditMapper.from_row(row) for row in self._session.scalars(statement))
 ```
+
+`append` first resolves an existing ID through the same mapper/canonical contract boundary. It inserts only a new ID, treats canonically identical content as an idempotent success, and raises `AppendOnlyConflictError` for divergent content without issuing update, delete, replace, merge, or upsert.
 
 - [ ] **Step 4: Run GREEN and regressions**
 
@@ -502,7 +504,7 @@ def test_mapper_failure_is_sanitized_without_sql_dsn_or_credentials() -> None:
     assert str(captured.value) == "capability record mapping failed"
 ```
 
-Add parametrized coverage for each persisted domain type: UUID, enum, tuple, aware datetime, revision, and fully materialized return. Assert raw mapper/driver errors and sensitive text never escape. Static tests forbid repository `commit`, `create_all`, Alembic commands, `SecretResolver`, bootstrap repositories, and public ORM/session return annotations.
+Add parametrized coverage for each persisted domain type: UUID, enum, tuple, aware datetime, revision, and fully materialized return. Assert raw mapper/driver errors and sensitive text never escape. Add a cross-repository table-driven guard covering every Task 12 append-only method — capability assessment; qualification results and assessment; readiness report and checks; READY decision; operational audit — and require the same new/identical/divergent/no-mutation outcomes. Static tests forbid repository `commit`, `create_all`, Alembic commands, `SecretResolver`, bootstrap repositories, and public ORM/session return annotations.
 
 - [ ] **Step 2: Run RED**
 
@@ -542,17 +544,16 @@ git commit -m "fix: sanitize operational persistence boundaries"
 
 ## Deferred to Task 13
 
-Task 12 must not create `test_concurrency_unit.py` or `test_append_only_unit.py`, and must not claim these are fully proven:
+Task 12 must not create `test_concurrency_unit.py` or `test_append_only_unit.py`. Its deterministic public contract is already complete before Task 13 begins. Task 13 adds only adversarial and concurrent proof:
 
-- zero-row stale handling for capability and transition `expected_revision` updates;
-- affected-row CAS under competing writers and exact concurrent revision progression;
-- identical canonical append-only retries as no-op;
-- divergent same-ID append-only retries as `AppendOnlyConflictError`;
-- uniqueness-race classification after PostgreSQL constraint failures;
-- no-mutation proof for every append-only row family;
-- concurrency matrices for assessments, results, reports, checks, decisions, transitions, and audit.
+- two writers contending on capability and transition `expected_revision` updates;
+- real affected-row CAS contention and concurrent revision progression;
+- uniqueness races and PostgreSQL constraint-failure classification;
+- concurrent identical and divergent retries for append-only row families;
+- timing-sensitive interleavings, lock scheduling, and isolation behavior;
+- no-mutation verification under races for assessments, results, reports, checks, decisions, and audit.
 
-Task 12 establishes statement shape, mapper use, successful-path behavior, claims, deterministic reads, and transaction ownership. Task 13 owns dedicated adversarial tests and corrections. Real PostgreSQL scheduling/locking proof remains in the `postgres_integration` gate.
+Task 13 must not redefine zero-row `OptimisticConcurrencyError`, exact `revision + 1`, canonical equality, idempotent identical retry, divergent same-ID `AppendOnlyConflictError`, or unchanged-row behavior. Those semantics, along with claims, deterministic reads, mapping, and transaction ownership, are implemented and proven with session doubles in Task 12. Real PostgreSQL scheduling and locking remain in the `postgres_integration` gate.
 
 ## Task 8: Final Task 12 Verification
 
@@ -572,7 +573,7 @@ git diff --check
 git diff --name-only 806fc41..HEAD
 ```
 
-Expected implementation paths are exactly `repositories.py`, `uow.py`, `test_repositories_unit.py`, and `test_uow_unit.py`. Stop if a spec, plan, port, mapper, model, migration, configuration, Task 13 test, or unrelated file appears.
+Expected implementation paths are exactly `repositories.py`, `uow.py`, `test_repositories_unit.py`, and `test_uow_unit.py`. Stop if a spec, plan, port, mapper, model, migration, configuration, Task 13 test, or unrelated file appears. Confirm the focused tests include both revision-conditioned zero-row/success behavior and the append-only new/identical/divergent/no-mutation matrix for every method owned by Task 12.
 
 - [ ] **Step 2: Run focused Task 12 tests**
 
@@ -605,6 +606,6 @@ git status --porcelain --untracked-files=all
 
 Expected searches return no forbidden repository/UoW matches and no repository commit calls.
 
-- [ ] **Step 6: Review the Task 13 boundary and history**
+- [ ] **Step 6: Review the Task 12/13 boundary and history**
 
-Confirm no Task 13 test files, renewal/reconciliation API, standalone evidence API, hidden report context, migration/schema creation, secrets, DSNs, audit-taxonomy changes, SQLite, merge, amend, push, or PR. Confirm `main` remains `031f93b` and V0.1-B remains `70ab5e4`. Stop after reporting; do not create a verification-only commit when the tree is clean.
+Confirm Task 12 owns and passes the complete deterministic revision, append-only, claim, and UoW contract. Confirm Task 13 is limited to two-writer contention, uniqueness races, concurrent identical/divergent retries, timing/interleavings, and real PostgreSQL concurrency. Confirm no Task 13 test files, renewal/reconciliation API, standalone evidence API, hidden report context, migration/schema creation, secrets, DSNs, audit-taxonomy changes, SQLite, merge, amend, push, or PR. Confirm `main` remains `031f93b` and V0.1-B remains `70ab5e4`. Stop after reporting; do not create a verification-only commit when the tree is clean.
