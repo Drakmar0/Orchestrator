@@ -1,4 +1,4 @@
-"""Shared SQLAlchemy adapter boundary and the capability repository.
+"""Shared SQLAlchemy adapter boundary and the operational record repositories.
 
 Every operational repository adapter receives the single ``Session`` owned by
 the operational unit of work, reads and writes only through the explicit
@@ -8,11 +8,19 @@ never build database engines and never touch schema management: unexpected
 persistence and mapping failures are translated once at this boundary into
 stable sanitized ``OperationalPersistenceError`` messages that never carry
 statements, connection material, credentials or text from the driver.
+
+The qualification adapter adds the claim and lease contract: ``claim`` decides
+acquisition liveness only from the incoming ``started_at``, persists the
+``profile_version`` selected by the qualification engine verbatim, replaces an
+expired claim while marking the superseded run ``ABANDONED``, and keeps
+ownership checks, append-only result/assessment retries, and completion inside
+the caller's transaction and row locks.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
+from datetime import datetime
 from typing import TypeVar
 from uuid import UUID
 
@@ -22,18 +30,29 @@ from sqlalchemy.orm import Session
 from orchestrator.infrastructure.operational.postgresql.mappers import (
     CapabilityAssessmentMapper,
     CapabilityRecordMapper,
+    ProbeResultMapper,
+    QualificationRunMapper,
 )
 from orchestrator.infrastructure.operational.postgresql.models import (
     CapabilityAssessmentRow,
     CapabilityRecordRow,
+    ProbeResultRow,
+    QualificationRunRow,
 )
 from orchestrator.operational.contracts.capabilities import (
     CapabilityAssessment,
+    CapabilityFailureCode,
     CapabilityRecord,
+)
+from orchestrator.operational.contracts.qualification import (
+    ProbeResult,
+    QualificationRun,
+    QualificationRunStatus,
 )
 from orchestrator.operational.ports.persistence import (
     AppendOnlyConflictError,
     CapabilityKey,
+    ClaimUnavailableError,
     OperationalPersistenceError,
     OptimisticConcurrencyError,
 )
@@ -51,6 +70,21 @@ _ASSESSMENT_READ_FAILED = "capability assessment read failed"
 _ASSESSMENT_MAPPING_FAILED = "capability assessment mapping failed"
 _ASSESSMENT_WRITE_FAILED = "capability assessment write failed"
 _ASSESSMENT_CONTENT_CONFLICT = "capability assessment content conflict"
+
+_QUALIFICATION_CLAIM_UNAVAILABLE = "qualification claim unavailable"
+_QUALIFICATION_READ_FAILED = "qualification run read failed"
+_QUALIFICATION_MAPPING_FAILED = "qualification run mapping failed"
+_QUALIFICATION_WRITE_FAILED = "qualification run write failed"
+_QUALIFICATION_REVISION_CHANGED = "qualification revision changed"
+_PROBE_RESULT_READ_FAILED = "probe result read failed"
+_PROBE_RESULT_MAPPING_FAILED = "probe result mapping failed"
+_PROBE_RESULT_WRITE_FAILED = "probe result write failed"
+_PROBE_RESULT_CONTENT_CONFLICT = "probe result content conflict"
+
+_ACTIVE_QUALIFICATION_STATUSES = (
+    QualificationRunStatus.CLAIMED,
+    QualificationRunStatus.RUNNING,
+)
 
 _CAPABILITY_KEY_COLUMNS = frozenset(
     {"worker_id", "capability_id", "provider_reference"},
@@ -315,4 +349,252 @@ class SqlCapabilityRepository:
             _CAPABILITY_MAPPING_FAILED,
             CapabilityRecordMapper.from_row,
             row,
+        )
+
+
+def _qualification_run_by_id(
+    run_id: UUID,
+) -> Select[tuple[QualificationRunRow]]:
+    """Select the exact run of one qualification attempt."""
+    return select(QualificationRunRow).where(
+        QualificationRunRow.qualification_run_id == run_id,
+    )
+
+
+def _active_qualification_for_key(
+    key: CapabilityKey,
+) -> Select[tuple[QualificationRunRow]]:
+    """Select the only live-claim candidate of a composite capability identity."""
+    return select(QualificationRunRow).where(
+        QualificationRunRow.worker_id == key.worker_id,
+        QualificationRunRow.capability_id == key.capability_id,
+        QualificationRunRow.provider_reference == key.provider_reference,
+        QualificationRunRow.status.in_(_ACTIVE_QUALIFICATION_STATUSES),
+    )
+
+
+def _mark_qualification_abandoned(
+    row: QualificationRunRow,
+    *,
+    completed_at: datetime,
+) -> None:
+    """Mark the superseded claim of the already locked row as abandoned.
+
+    The caller holds the row lock, so the terminal status, its failure code and
+    the single revision step are written through the same session and
+    transaction that stages the replacement claim.
+    """
+    row.status = QualificationRunStatus.ABANDONED
+    row.completed_at = completed_at
+    row.failure_code = CapabilityFailureCode.QUALIFICATION_FAILED
+    row.revision = row.revision + 1
+
+
+def _probe_result_by_id(
+    probe_result_id: UUID,
+) -> Select[tuple[ProbeResultRow]]:
+    """Select one append-only probe result by its identifier."""
+    return select(ProbeResultRow).where(
+        ProbeResultRow.probe_result_id == probe_result_id,
+    )
+
+
+def _canonical_probe_result_ids(
+    results: tuple[ProbeResult, ...],
+) -> tuple[UUID, ...]:
+    """The canonical probe-result identity tuple of a finalized run."""
+    return tuple(sorted({result.probe_result_id for result in results}, key=str))
+
+
+def _qualification_completion_update(
+    completed: QualificationRun,
+    *,
+    observed_revision: int,
+) -> Update:
+    """One revision-conditioned terminal update of the already locked run.
+
+    Only the terminal state, its canonical probe identities and the single
+    revision step are written: the identity, profile and lease of the locked
+    claim stay exactly as they were acquired.
+    """
+    mapped_row = _map_to_row(
+        _QUALIFICATION_MAPPING_FAILED,
+        QualificationRunMapper.to_row,
+        completed,
+    )
+    return (
+        update(QualificationRunRow)
+        .where(
+            QualificationRunRow.qualification_run_id
+            == completed.qualification_run_id,
+            QualificationRunRow.revision == observed_revision,
+        )
+        .values(
+            status=mapped_row.status,
+            completed_at=mapped_row.completed_at,
+            probe_result_ids=mapped_row.probe_result_ids,
+            failure_code=mapped_row.failure_code,
+            revision=completed.revision,
+        )
+    )
+
+
+class SqlQualificationRepository:
+    """PostgreSQL adapter for the committed ``QualificationRepository`` port.
+
+    The adapter holds only the session injected by the operational unit of
+    work. Claim acquisition locks the active claim of the composite identity,
+    decides liveness from the incoming ``started_at`` alone — replacing an
+    expired claim and marking the superseded run as ``ABANDONED`` — and
+    persists the supplied ``profile_version`` verbatim without ever reading a
+    clock. Ownership verification locks the exact run and rejects missing,
+    replaced, terminal or expired runs without renewal. Results and
+    assessments are append-only by canonical content; completion finalizes the
+    already locked run with one revision-conditioned statement.
+    """
+
+    def __init__(self, session: Session) -> None:
+        self._session = session
+
+    def claim(
+        self,
+        key: CapabilityKey,
+        run_id: UUID,
+        profile_version: str,
+        started_at: datetime,
+        lease_expires_at: datetime,
+    ) -> QualificationRun:
+        existing = _fetch_row(
+            _QUALIFICATION_READ_FAILED,
+            self._session,
+            _active_qualification_for_key(key).with_for_update(),
+        )
+        if existing is not None and existing.lease_expires_at > started_at:
+            raise ClaimUnavailableError(_QUALIFICATION_CLAIM_UNAVAILABLE)
+        if existing is not None:
+            _mark_qualification_abandoned(existing, completed_at=started_at)
+        claimed = QualificationRun(
+            qualification_run_id=run_id,
+            capability_id=key.capability_id,
+            worker_id=key.worker_id,
+            provider_reference=key.provider_reference,
+            profile_version=profile_version,
+            status=QualificationRunStatus.CLAIMED,
+            started_at=started_at,
+            completed_at=None,
+            lease_expires_at=lease_expires_at,
+            probe_result_ids=(),
+            failure_code=None,
+            revision=1,
+        )
+        _add_row(
+            _QUALIFICATION_WRITE_FAILED,
+            self._session,
+            _map_to_row(
+                _QUALIFICATION_MAPPING_FAILED,
+                QualificationRunMapper.to_row,
+                claimed,
+            ),
+        )
+        return claimed
+
+    def require_owned_live_run_for_update(
+        self,
+        run_id: UUID,
+        now: datetime,
+    ) -> QualificationRun:
+        row = _fetch_row(
+            _QUALIFICATION_READ_FAILED,
+            self._session,
+            _qualification_run_by_id(run_id).with_for_update(),
+        )
+        if row is None:
+            raise ClaimUnavailableError(_QUALIFICATION_CLAIM_UNAVAILABLE)
+        run = _map_from_row(
+            _QUALIFICATION_MAPPING_FAILED,
+            QualificationRunMapper.from_row,
+            row,
+        )
+        if (
+            run.status not in _ACTIVE_QUALIFICATION_STATUSES
+            or now >= run.lease_expires_at
+        ):
+            raise ClaimUnavailableError(_QUALIFICATION_CLAIM_UNAVAILABLE)
+        return run
+
+    def add_results(self, results: tuple[ProbeResult, ...]) -> None:
+        for result in results:
+            self._append_probe_result(result)
+
+    def add_assessment(self, assessment: CapabilityAssessment) -> None:
+        row = _fetch_row(
+            _ASSESSMENT_READ_FAILED,
+            self._session,
+            _assessment_by_id(assessment.assessment_id),
+        )
+        if row is not None:
+            persisted = _map_from_row(
+                _ASSESSMENT_MAPPING_FAILED,
+                CapabilityAssessmentMapper.from_row,
+                row,
+            )
+            if persisted != assessment:
+                raise AppendOnlyConflictError(_ASSESSMENT_CONTENT_CONFLICT)
+            return
+        _add_row(
+            _ASSESSMENT_WRITE_FAILED,
+            self._session,
+            _map_to_row(
+                _ASSESSMENT_MAPPING_FAILED,
+                CapabilityAssessmentMapper.to_row,
+                assessment,
+            ),
+        )
+
+    def complete(
+        self,
+        run: QualificationRun,
+        results: tuple[ProbeResult, ...],
+    ) -> QualificationRun:
+        completed = run.model_copy(
+            update={
+                "probe_result_ids": _canonical_probe_result_ids(results),
+                "revision": run.revision + 1,
+            },
+        )
+        affected = _execute_rowcount(
+            _QUALIFICATION_WRITE_FAILED,
+            self._session,
+            _qualification_completion_update(
+                completed,
+                observed_revision=run.revision,
+            ),
+        )
+        if affected != 1:
+            raise OptimisticConcurrencyError(_QUALIFICATION_REVISION_CHANGED)
+        return completed
+
+    def _append_probe_result(self, result: ProbeResult) -> None:
+        row = _fetch_row(
+            _PROBE_RESULT_READ_FAILED,
+            self._session,
+            _probe_result_by_id(result.probe_result_id),
+        )
+        if row is not None:
+            persisted = _map_from_row(
+                _PROBE_RESULT_MAPPING_FAILED,
+                ProbeResultMapper.from_row,
+                row,
+            )
+            if persisted != result:
+                raise AppendOnlyConflictError(_PROBE_RESULT_CONTENT_CONFLICT)
+            return
+        _add_row(
+            _PROBE_RESULT_WRITE_FAILED,
+            self._session,
+            _map_to_row(
+                _PROBE_RESULT_MAPPING_FAILED,
+                ProbeResultMapper.to_row,
+                result,
+            ),
         )

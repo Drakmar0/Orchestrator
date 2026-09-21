@@ -1,9 +1,11 @@
 """Session-double tests for the Task 12 operational adapter boundary.
 
-Task 1 scope only: the shared sanitized adapter helpers and
+Task 1 scope: the shared sanitized adapter helpers and
 ``SqlCapabilityRepository`` for ``get``, ``require``, ``require_for_update``,
-``list_current``, ``add``, ``put`` and ``add_assessment``. Doubles verify
-mapper selection, predicates, canonical ordering, requested row locks,
+``list_current``, ``add``, ``put`` and ``add_assessment``. Task 2 scope: the
+``SqlQualificationRepository`` claim, ownership, append-only result and
+assessment, and completion contract. Doubles verify mapper selection,
+predicates, canonical ordering, requested row locks, claim lease boundaries,
 deterministic affected-row handling, exact revision progression, canonical
 append-only equivalence/divergence, sanitization and transaction ownership;
 real PostgreSQL locking and contention belong to the Task 13 gate.
@@ -18,6 +20,7 @@ from typing import get_type_hints
 from uuid import UUID
 
 import pytest
+from pydantic import ValidationError
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
 from orchestrator.contracts.security import ProvenanceEntry
@@ -25,20 +28,32 @@ from orchestrator.infrastructure.operational.postgresql import repositories
 from orchestrator.infrastructure.operational.postgresql.mappers import (
     CapabilityAssessmentMapper,
     CapabilityRecordMapper,
+    ProbeResultMapper,
+    QualificationRunMapper,
 )
 from orchestrator.infrastructure.operational.postgresql.models import (
     CapabilityAssessmentRow,
     CapabilityRecordRow,
+    QualificationRunRow,
 )
 from orchestrator.infrastructure.operational.postgresql.repositories import (
     SqlCapabilityRepository,
+    SqlQualificationRepository,
 )
 from orchestrator.operational.contracts.capabilities import (
     CapabilityAssessment,
+    CapabilityFailureCode,
     CapabilityRecord,
     CapabilityRecordStatus,
 )
 from orchestrator.operational.contracts.common import EvidenceEntry
+from orchestrator.operational.contracts.qualification import (
+    ProbeFailureCode,
+    ProbeOutcome,
+    ProbeResult,
+    QualificationRun,
+    QualificationRunStatus,
+)
 from orchestrator.operational.ports.persistence import (
     AppendOnlyConflictError,
     CapabilityKey,
@@ -46,6 +61,7 @@ from orchestrator.operational.ports.persistence import (
     ClaimUnavailableError,
     OperationalPersistenceError,
     OptimisticConcurrencyError,
+    QualificationRepository,
 )
 
 
@@ -883,3 +899,1077 @@ def test_capability_repository_source_never_commits_resolves_secrets_or_migrates
     source = Path(repositories.__file__).read_text(encoding="utf-8")
     for token in FORBIDDEN_SOURCE_TOKENS:
         assert token not in source, token
+
+
+QUALIFICATION_PUBLIC_METHODS = (
+    "claim",
+    "require_owned_live_run_for_update",
+    "add_results",
+    "add_assessment",
+    "complete",
+)
+
+QUALIFICATION_FORBIDDEN_SOURCE_TOKENS = (
+    "def renew",
+    "def extend",
+    "def heartbeat",
+    "def reclaim",
+    "def abandon",
+    "def reconcile",
+)
+
+QUALIFICATION_KEY = CapabilityKey(WORKER_ID, CAPABILITY_ID_A, PROVIDER_A)
+PROFILE_VERSION = "operational-profile-2026.09.20"
+OTHER_PROFILE_VERSION = "operational-profile-2026.09.21"
+CLAIM_RUN_ID = UUID("00000000-0000-0000-0000-000000000907")
+SUPERSEDED_RUN_ID = UUID("00000000-0000-0000-0000-000000000908")
+PROBE_RESULT_ID_C = UUID("00000000-0000-0000-0000-000000000909")
+STARTED_AT = NOW
+LEASE_EXPIRES_AT = NOW + timedelta(seconds=120)
+CLAIM_UNAVAILABLE_MESSAGE = "qualification claim unavailable"
+
+
+def qualification_run(
+    *,
+    run_id: UUID = RUN_ID,
+    status: QualificationRunStatus = QualificationRunStatus.CLAIMED,
+    profile_version: str = PROFILE_VERSION,
+    started_at: datetime = STARTED_AT,
+    completed_at: datetime | None = None,
+    lease_expires_at: datetime = LEASE_EXPIRES_AT,
+    probe_result_ids: tuple[UUID, ...] = (),
+    failure_code: CapabilityFailureCode | None = None,
+    revision: int = 1,
+) -> QualificationRun:
+    """Build the exact qualification lifecycle contract of these tests."""
+    return QualificationRun(
+        qualification_run_id=run_id,
+        capability_id=CAPABILITY_ID_A,
+        worker_id=WORKER_ID,
+        provider_reference=PROVIDER_A,
+        profile_version=profile_version,
+        status=status,
+        started_at=started_at,
+        completed_at=completed_at,
+        lease_expires_at=lease_expires_at,
+        probe_result_ids=probe_result_ids,
+        failure_code=failure_code,
+        revision=revision,
+    )
+
+
+def existing_claim(
+    *,
+    run_id: UUID = SUPERSEDED_RUN_ID,
+    lease_expires_at: datetime,
+) -> QualificationRun:
+    """An active claim whose liveness is decided only by the incoming start."""
+    return qualification_run(
+        run_id=run_id,
+        status=QualificationRunStatus.RUNNING,
+        started_at=STARTED_AT - timedelta(seconds=300),
+        lease_expires_at=lease_expires_at,
+    )
+
+
+def terminal_run(
+    status: QualificationRunStatus = QualificationRunStatus.ABANDONED,
+    *,
+    run_id: UUID = RUN_ID,
+    lease_expires_at: datetime = LEASE_EXPIRES_AT,
+) -> QualificationRun:
+    """A superseded or finished run: exactly the rows ownership must reject."""
+    return qualification_run(
+        run_id=run_id,
+        status=status,
+        completed_at=STARTED_AT,
+        lease_expires_at=lease_expires_at,
+        failure_code=(
+            None
+            if status is QualificationRunStatus.COMPLETED
+            else CapabilityFailureCode.QUALIFICATION_FAILED
+        ),
+    )
+
+
+def probe_result(
+    probe_result_id: UUID = PROBE_RESULT_ID_A,
+    *,
+    probe_id: str = "python.presence",
+    outcome: ProbeOutcome = ProbeOutcome.PASS,
+    normalized_value: object = "3.14",
+) -> ProbeResult:
+    """Build one append-only probe result contract."""
+    return ProbeResult(
+        probe_result_id=probe_result_id,
+        probe_id=probe_id,
+        capability_id=CAPABILITY_ID_A,
+        worker_id=WORKER_ID,
+        provider_reference=PROVIDER_A,
+        started_at=STARTED_AT,
+        completed_at=STARTED_AT + timedelta(seconds=1),
+        outcome=outcome,
+        normalized_value=normalized_value,  # type: ignore[arg-type]
+        failure_code=(
+            None
+            if outcome is ProbeOutcome.PASS
+            else ProbeFailureCode.PROBE_EXECUTION_FAILED
+        ),
+        evidence=(EVIDENCE_Z, EVIDENCE_A),
+    )
+
+
+def qualification_repository(
+    session: RecordingSession,
+) -> SqlQualificationRepository:
+    """Build the qualification adapter over a duck-typed session double."""
+    return SqlQualificationRepository(session)  # type: ignore[arg-type]
+
+
+def statements_of_kind(session: RecordingSession, kind: str) -> list[object]:
+    return [
+        statement
+        for statement in session.statements
+        if str(getattr(statement, "__visit_name__", type(statement).__name__))
+        == kind
+    ]
+
+
+def only_statement_of_kind(session: RecordingSession, kind: str) -> object:
+    statements = statements_of_kind(session, kind)
+    assert len(statements) == 1, statement_kinds(session)
+    return statements[0]
+
+
+def assert_rejection(error: ClaimUnavailableError, expected: str) -> None:
+    """A deliberate domain rejection stays stable and leaks nothing."""
+    assert str(error) == expected
+    assert error.__cause__ is None
+    assert all(token not in str(error) for token in FORBIDDEN_ERROR_TOKENS)
+
+
+def expected_claim_row_values(
+    *,
+    profile_version: str = PROFILE_VERSION,
+    run_id: UUID = CLAIM_RUN_ID,
+) -> dict[str, object]:
+    """The exact column values of a newly acquired qualification claim."""
+    return {
+        "qualification_run_id": run_id,
+        "capability_id": CAPABILITY_ID_A,
+        "worker_id": WORKER_ID,
+        "provider_reference": PROVIDER_A,
+        "profile_version": profile_version,
+        "status": QualificationRunStatus.CLAIMED,
+        "started_at": STARTED_AT,
+        "completed_at": None,
+        "lease_expires_at": LEASE_EXPIRES_AT,
+        "probe_result_ids": [],
+        "failure_code": None,
+        "revision": 1,
+    }
+
+
+def superseded_row_values(
+    *,
+    lease_expires_at: datetime = STARTED_AT,
+) -> dict[str, object]:
+    """The exact column values of a claim replaced atomically as ABANDONED."""
+    return {
+        "qualification_run_id": SUPERSEDED_RUN_ID,
+        "capability_id": CAPABILITY_ID_A,
+        "worker_id": WORKER_ID,
+        "provider_reference": PROVIDER_A,
+        "profile_version": PROFILE_VERSION,
+        "status": QualificationRunStatus.ABANDONED,
+        "started_at": STARTED_AT - timedelta(seconds=300),
+        "completed_at": STARTED_AT,
+        "lease_expires_at": lease_expires_at,
+        "probe_result_ids": [],
+        "failure_code": CapabilityFailureCode.QUALIFICATION_FAILED,
+        "revision": 2,
+    }
+
+
+def claimed_row(session: RecordingSession) -> dict[str, object]:
+    """Exactly one row was staged and it is the newly acquired claim."""
+    assert len(session.added) == 1, session.added
+    return row_values(session.added[0])
+
+
+def claim_key_and_lease(
+    repository: SqlQualificationRepository,
+    *,
+    profile_version: str = PROFILE_VERSION,
+) -> QualificationRun:
+    """Claim through the committed signature without any hidden clock input."""
+    return repository.claim(
+        QUALIFICATION_KEY,
+        CLAIM_RUN_ID,
+        profile_version,
+        STARTED_AT,
+        LEASE_EXPIRES_AT,
+    )
+
+
+def test_qualification_claim_uses_incoming_started_at_at_both_lease_boundaries(
+) -> None:
+    """A lease strictly beyond the incoming start is live; equality replaces."""
+    live_row = QualificationRunMapper.to_row(
+        existing_claim(lease_expires_at=STARTED_AT + timedelta(seconds=1)),
+    )
+    live_session = RecordingSession(scalar_results=(live_row,))
+    live_row_before = row_values(live_row)
+
+    with pytest.raises(ClaimUnavailableError) as captured:
+        claim_key_and_lease(qualification_repository(live_session))
+
+    assert_rejection(captured.value, CLAIM_UNAVAILABLE_MESSAGE)
+    assert live_session.added == []
+    assert live_session.deleted == []
+    assert row_values(live_row) == live_row_before
+    assert "update" not in statement_kinds(live_session)
+
+    expired_row = QualificationRunMapper.to_row(
+        existing_claim(lease_expires_at=STARTED_AT),
+    )
+    expired_session = RecordingSession(scalar_results=(expired_row,))
+
+    claimed = claim_key_and_lease(qualification_repository(expired_session))
+
+    assert claimed.qualification_run_id == CLAIM_RUN_ID
+    assert claimed.profile_version == PROFILE_VERSION
+    assert claimed.status is QualificationRunStatus.CLAIMED
+    assert claimed.started_at == STARTED_AT
+    assert claimed.lease_expires_at == LEASE_EXPIRES_AT
+    assert claimed.revision == 1
+    assert row_values(expired_row) == superseded_row_values()
+    assert claimed_row(expired_session) == expected_claim_row_values()
+    assert_no_transaction_control(expired_session)
+
+
+def assert_no_transaction_control(session: RecordingSession) -> None:
+    """Repositories stage writes; only the unit of work controls the unit."""
+    assert session.commits == 0
+    assert session.rollbacks == 0
+    assert session.flushes == 0
+
+
+def test_qualification_claim_replaces_a_claim_expired_before_the_incoming_start(
+) -> None:
+    expired_row = QualificationRunMapper.to_row(
+        existing_claim(lease_expires_at=STARTED_AT - timedelta(seconds=1)),
+    )
+    session = RecordingSession(scalar_results=(expired_row,))
+
+    claimed = claim_key_and_lease(qualification_repository(session))
+
+    assert row_values(expired_row) == superseded_row_values(
+        lease_expires_at=STARTED_AT - timedelta(seconds=1),
+    )
+    assert claimed_row(session) == expected_claim_row_values()
+    assert claimed.revision == 1
+
+
+def test_qualification_claim_replaces_under_the_same_locked_session() -> None:
+    expired_row = QualificationRunMapper.to_row(
+        existing_claim(lease_expires_at=STARTED_AT),
+    )
+    session = RecordingSession(scalar_results=(expired_row,))
+
+    claim_key_and_lease(qualification_repository(session))
+
+    assert len(session.scalar_statements) == 1
+    assert session.scalar_statements[0]._for_update_arg is not None
+    assert len(session.added) == 1
+    assert session.statements[0] is session.scalar_statements[0]
+
+
+def test_qualification_claim_stages_the_exact_new_run_without_a_prior_claim(
+) -> None:
+    session = RecordingSession(scalar_results=(None,))
+
+    claimed = claim_key_and_lease(qualification_repository(session))
+
+    assert claimed == qualification_run(run_id=CLAIM_RUN_ID)
+    assert claimed_row(session) == expected_claim_row_values()
+    assert session.deleted == []
+    assert statement_kinds(session) == ["select"]
+    assert_no_transaction_control(session)
+
+
+def test_qualification_claim_persists_the_engine_selected_profile_version(
+) -> None:
+    engineered = "  Operational-Profile 2026.09.20  "
+    first = RecordingSession(scalar_results=(None,))
+    second = RecordingSession(scalar_results=(None,))
+
+    first_claim = claim_key_and_lease(
+        qualification_repository(first),
+        profile_version=engineered,
+    )
+    second_claim = claim_key_and_lease(
+        qualification_repository(second),
+        profile_version=OTHER_PROFILE_VERSION,
+    )
+
+    assert first_claim.profile_version == engineered
+    assert second_claim.profile_version == OTHER_PROFILE_VERSION
+    assert claimed_row(first)["profile_version"] == engineered
+    assert claimed_row(second)["profile_version"] == OTHER_PROFILE_VERSION
+    assert first_claim.profile_version != second_claim.profile_version
+    assert len(first.scalar_statements) == 1
+    assert len(second.scalar_statements) == 1
+
+
+def test_qualification_claim_pins_the_active_claim_of_the_composite_key(
+) -> None:
+    session = RecordingSession(scalar_results=(None,))
+
+    claim_key_and_lease(qualification_repository(session))
+
+    criteria = where_values(session.scalar_statements[0])
+    assert set(criteria) == {
+        "worker_id",
+        "capability_id",
+        "provider_reference",
+        "status",
+    }
+    assert criteria["worker_id"] == WORKER_ID
+    assert criteria["capability_id"] == CAPABILITY_ID_A
+    assert criteria["provider_reference"] == PROVIDER_A
+    assert tuple(criteria["status"]) == (
+        QualificationRunStatus.CLAIMED,
+        QualificationRunStatus.RUNNING,
+    )
+    assert session.scalar_statements[0]._for_update_arg is not None
+
+
+def test_qualification_claim_delegates_run_shape_validation_to_the_contract(
+) -> None:
+    session = RecordingSession(scalar_results=(None,))
+
+    with pytest.raises(ValidationError):
+        qualification_repository(session).claim(
+            QUALIFICATION_KEY,
+            CLAIM_RUN_ID,
+            PROFILE_VERSION,
+            STARTED_AT,
+            STARTED_AT,
+        )
+
+    assert session.added == []
+
+
+def test_qualification_claim_maps_the_new_run_through_the_explicit_mapper(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mapped: list[object] = []
+    patch_mapper(monkeypatch, QualificationRunMapper, "to_row", mapped)
+    session = RecordingSession(scalar_results=(None,))
+
+    claimed = claim_key_and_lease(qualification_repository(session))
+
+    assert mapped == [claimed]
+    assert mapped[0] is claimed
+    assert row_values(session.added[0]) == expected_claim_row_values()
+
+
+def test_qualification_claim_uses_no_clock_beyond_the_incoming_started_at(
+) -> None:
+    """Both the superseded row and the new run reuse the incoming start."""
+    started = datetime(2027, 3, 4, 5, 6, 7, tzinfo=timezone.utc)
+    expires = started + timedelta(seconds=120)
+    superseded = existing_claim(lease_expires_at=started)
+    superseded_row = QualificationRunMapper.to_row(superseded)
+    session = RecordingSession(scalar_results=(superseded_row,))
+
+    claimed = qualification_repository(session).claim(
+        QUALIFICATION_KEY,
+        CLAIM_RUN_ID,
+        PROFILE_VERSION,
+        started,
+        expires,
+    )
+
+    assert claimed.started_at == started
+    assert claimed.lease_expires_at == expires
+    assert claimed.completed_at is None
+    assert row_values(superseded_row)["completed_at"] == started
+    assert row_values(session.added[0])["started_at"] == started
+    assert row_values(session.added[0])["lease_expires_at"] == expires
+
+
+def test_require_owned_live_run_for_update_requests_a_row_lock() -> None:
+    live_row = QualificationRunMapper.to_row(qualification_run())
+    session = RecordingSession(scalar_results=(live_row,))
+
+    owned = qualification_repository(session).require_owned_live_run_for_update(
+        RUN_ID,
+        LEASE_EXPIRES_AT - timedelta(seconds=1),
+    )
+
+    assert type(owned) is QualificationRun
+    assert owned == qualification_run()
+    assert session.scalar_statements[0]._for_update_arg is not None
+    assert where_values(session.scalar_statements[0]) == {
+        "qualification_run_id": RUN_ID,
+    }
+    assert statement_kinds(session) == ["select"]
+    assert session.added == []
+    assert session.deleted == []
+    assert_no_transaction_control(session)
+
+
+def test_require_owned_live_run_for_update_rejects_a_missing_run() -> None:
+    session = RecordingSession(scalar_results=(None,))
+
+    with pytest.raises(ClaimUnavailableError) as captured:
+        qualification_repository(session).require_owned_live_run_for_update(
+            RUN_ID,
+            STARTED_AT,
+        )
+
+    assert_rejection(captured.value, CLAIM_UNAVAILABLE_MESSAGE)
+    assert session.added == []
+    assert statement_kinds(session) == ["select"]
+
+
+def test_require_owned_live_run_for_update_rejects_a_replaced_run_id() -> None:
+    session = RecordingSession(scalar_results=(None,))
+
+    with pytest.raises(ClaimUnavailableError) as captured:
+        qualification_repository(session).require_owned_live_run_for_update(
+            SUPERSEDED_RUN_ID,
+            STARTED_AT,
+        )
+
+    assert_rejection(captured.value, CLAIM_UNAVAILABLE_MESSAGE)
+    assert where_values(session.scalar_statements[0]) == {
+        "qualification_run_id": SUPERSEDED_RUN_ID,
+    }
+
+
+@pytest.mark.parametrize(
+    "status",
+    (
+        QualificationRunStatus.ABANDONED,
+        QualificationRunStatus.COMPLETED,
+        QualificationRunStatus.FAILED,
+    ),
+)
+def test_require_owned_live_run_for_update_rejects_terminal_runs(
+    status: QualificationRunStatus,
+) -> None:
+    session = RecordingSession(
+        scalar_results=(QualificationRunMapper.to_row(terminal_run(status)),),
+    )
+
+    with pytest.raises(ClaimUnavailableError) as captured:
+        qualification_repository(session).require_owned_live_run_for_update(
+            RUN_ID,
+            STARTED_AT,
+        )
+
+    assert_rejection(captured.value, CLAIM_UNAVAILABLE_MESSAGE)
+    assert session.added == []
+    assert "update" not in statement_kinds(session)
+
+
+def test_require_owned_live_run_for_update_rejects_expiry_equality_and_beyond(
+) -> None:
+    for now in (LEASE_EXPIRES_AT, LEASE_EXPIRES_AT + timedelta(seconds=1)):
+        live_row = QualificationRunMapper.to_row(qualification_run())
+        session = RecordingSession(scalar_results=(live_row,))
+
+        with pytest.raises(ClaimUnavailableError) as captured:
+            qualification_repository(session).require_owned_live_run_for_update(
+                RUN_ID,
+                now,
+            )
+
+        assert_rejection(captured.value, CLAIM_UNAVAILABLE_MESSAGE)
+        assert row_values(live_row) == row_values(
+            QualificationRunMapper.to_row(qualification_run()),
+        )
+        assert "update" not in statement_kinds(session)
+
+
+@pytest.mark.parametrize(
+    "status",
+    (QualificationRunStatus.CLAIMED, QualificationRunStatus.RUNNING),
+)
+def test_require_owned_live_run_for_update_accepts_only_a_live_active_run(
+    status: QualificationRunStatus,
+) -> None:
+    active = qualification_run(status=status)
+    session = RecordingSession(
+        scalar_results=(QualificationRunMapper.to_row(active),),
+    )
+
+    owned = qualification_repository(session).require_owned_live_run_for_update(
+        RUN_ID,
+        LEASE_EXPIRES_AT - timedelta(seconds=1),
+    )
+
+    assert owned == active
+    assert owned.lease_expires_at == LEASE_EXPIRES_AT
+    assert owned.revision == active.revision
+    assert owned.profile_version == PROFILE_VERSION
+    assert session.added == []
+    assert "update" not in statement_kinds(session)
+    assert_no_transaction_control(session)
+
+
+def test_add_results_inserts_every_new_probe_result_once() -> None:
+    first = probe_result(PROBE_RESULT_ID_A)
+    second = probe_result(PROBE_RESULT_ID_B, probe_id="python.version")
+    session = RecordingSession(scalar_results=(None, None))
+
+    assert qualification_repository(session).add_results((first, second)) is None
+
+    assert [row_values(row) for row in session.added] == [
+        row_values(ProbeResultMapper.to_row(first)),
+        row_values(ProbeResultMapper.to_row(second)),
+    ]
+    assert statement_kinds(session) == ["select", "select"]
+    assert session.deleted == []
+    assert_no_transaction_control(session)
+
+
+def test_add_results_identical_retry_is_an_idempotent_noop() -> None:
+    persisted = ProbeResultMapper.to_row(probe_result())
+    persisted_before = row_values(persisted)
+    session = RecordingSession(scalar_results=(persisted,))
+
+    assert qualification_repository(session).add_results((probe_result(),)) is None
+
+    assert session.added == []
+    assert session.deleted == []
+    assert row_values(persisted) == persisted_before
+    assert statement_kinds(session) == ["select"]
+
+
+def test_add_results_canonically_equal_retry_is_an_idempotent_noop() -> None:
+    persisted = ProbeResultMapper.to_row(probe_result())
+    persisted.evidence = list(reversed(list(persisted.evidence)))
+    persisted_before = row_values(persisted)
+    session = RecordingSession(scalar_results=(persisted,))
+
+    assert qualification_repository(session).add_results((probe_result(),)) is None
+
+    assert ProbeResultMapper.from_row(persisted) == probe_result()
+    assert session.added == []
+    assert row_values(persisted) == persisted_before
+
+
+def test_add_results_divergent_retry_raises_without_mutating_the_persisted_row(
+) -> None:
+    persisted = ProbeResultMapper.to_row(
+        probe_result(outcome=ProbeOutcome.FAIL, normalized_value="3.13"),
+    )
+    persisted_before = row_values(persisted)
+    session = RecordingSession(scalar_results=(persisted,))
+
+    with pytest.raises(AppendOnlyConflictError) as captured:
+        qualification_repository(session).add_results((probe_result(),))
+
+    assert str(captured.value) == "probe result content conflict"
+    assert session.added == []
+    assert session.deleted == []
+    assert row_values(persisted) == persisted_before
+    assert statement_kinds(session) == ["select"]
+
+
+def test_add_results_applies_the_matrix_to_every_identity_in_the_tuple() -> None:
+    new_result = probe_result(PROBE_RESULT_ID_A)
+    identical = probe_result(PROBE_RESULT_ID_B, probe_id="python.version")
+    persisted_identical = ProbeResultMapper.to_row(identical)
+    session = RecordingSession(scalar_results=(None, persisted_identical))
+
+    qualification_repository(session).add_results((new_result, identical))
+
+    assert [row_values(row) for row in session.added] == [
+        row_values(ProbeResultMapper.to_row(new_result)),
+    ]
+
+    divergent_identical = ProbeResultMapper.to_row(identical)
+    divergent = probe_result(
+        PROBE_RESULT_ID_B,
+        probe_id="python.version",
+        outcome=ProbeOutcome.TIMEOUT,
+    )
+    divergent_before = row_values(divergent_identical)
+    failing_session = RecordingSession(
+        scalar_results=(persisted_identical, divergent_identical),
+    )
+
+    with pytest.raises(AppendOnlyConflictError) as captured:
+        qualification_repository(failing_session).add_results(
+            (identical, divergent),
+        )
+
+    assert str(captured.value) == "probe result content conflict"
+    assert failing_session.added == []
+    assert row_values(divergent_identical) == divergent_before
+    assert statement_kinds(failing_session) == ["select", "select"]
+
+
+def test_add_results_uses_the_explicit_probe_result_mapper(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    result = probe_result()
+    persisted = ProbeResultMapper.to_row(result)
+    mapped: list[object] = []
+    loaded: list[object] = []
+    patch_mapper(monkeypatch, ProbeResultMapper, "to_row", mapped)
+    patch_mapper(monkeypatch, ProbeResultMapper, "from_row", loaded)
+    session = RecordingSession(scalar_results=(None, persisted))
+
+    qualification_repository(session).add_results((result,))
+    qualification_repository(session).add_results((result,))
+
+    assert mapped == [result]
+    assert loaded == [persisted]
+
+
+def test_qualification_add_assessment_inserts_a_new_identity_once() -> None:
+    session = RecordingSession(scalar_results=(None,))
+
+    assert qualification_repository(session).add_assessment(ASSESSMENT) is None
+
+    assert [row_values(row) for row in session.added] == [
+        row_values(CapabilityAssessmentMapper.to_row(ASSESSMENT)),
+    ]
+    assert statement_kinds(session) == ["select"]
+    assert session.deleted == []
+    assert_no_transaction_control(session)
+
+
+def test_qualification_add_assessment_identical_retry_is_an_idempotent_noop(
+) -> None:
+    persisted = CapabilityAssessmentMapper.to_row(ASSESSMENT)
+    persisted_before = row_values(persisted)
+    session = RecordingSession(scalar_results=(persisted,))
+
+    assert qualification_repository(session).add_assessment(ASSESSMENT) is None
+
+    assert session.added == []
+    assert session.deleted == []
+    assert row_values(persisted) == persisted_before
+    assert statement_kinds(session) == ["select"]
+
+
+def test_qualification_add_assessment_canonically_equal_retry_is_a_noop() -> None:
+    persisted = CapabilityAssessmentMapper.to_row(ASSESSMENT)
+    persisted.probe_result_ids = list(reversed(list(persisted.probe_result_ids)))
+    persisted_before = row_values(persisted)
+    session = RecordingSession(scalar_results=(persisted,))
+
+    assert qualification_repository(session).add_assessment(ASSESSMENT) is None
+
+    assert CapabilityAssessmentMapper.from_row(persisted) == ASSESSMENT
+    assert session.added == []
+    assert row_values(persisted) == persisted_before
+
+
+def test_qualification_add_assessment_divergent_retry_raises_without_mutation(
+) -> None:
+    persisted = CapabilityAssessmentMapper.to_row(
+        assessment(profile_version="2"),
+    )
+    persisted_before = row_values(persisted)
+    session = RecordingSession(scalar_results=(persisted,))
+
+    with pytest.raises(AppendOnlyConflictError) as captured:
+        qualification_repository(session).add_assessment(ASSESSMENT)
+
+    assert str(captured.value) == "capability assessment content conflict"
+    assert session.added == []
+    assert session.deleted == []
+    assert row_values(persisted) == persisted_before
+    assert statement_kinds(session) == ["select"]
+
+
+def test_qualification_add_assessment_uses_the_explicit_mapper(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    persisted = CapabilityAssessmentMapper.to_row(ASSESSMENT)
+    mapped: list[object] = []
+    loaded: list[object] = []
+    patch_mapper(monkeypatch, CapabilityAssessmentMapper, "to_row", mapped)
+    patch_mapper(monkeypatch, CapabilityAssessmentMapper, "from_row", loaded)
+    session = RecordingSession(scalar_results=(None, persisted))
+
+    qualification_repository(session).add_assessment(ASSESSMENT)
+    qualification_repository(session).add_assessment(ASSESSMENT)
+
+    assert mapped == [ASSESSMENT]
+    assert loaded == [persisted]
+
+
+def completed_terminal(
+    *,
+    status: QualificationRunStatus = QualificationRunStatus.COMPLETED,
+    completed_at: datetime = STARTED_AT + timedelta(seconds=30),
+) -> QualificationRun:
+    """The terminal state of an already locked run, as the caller supplies it."""
+    return qualification_run().model_copy(
+        update={
+            "status": status,
+            "completed_at": completed_at,
+            "failure_code": (
+                None
+                if status is QualificationRunStatus.COMPLETED
+                else CapabilityFailureCode.QUALIFICATION_FAILED
+            ),
+        },
+    )
+
+
+def test_qualification_complete_persists_the_supplied_terminal_state() -> None:
+    results = (
+        probe_result(PROBE_RESULT_ID_B, probe_id="python.version"),
+        probe_result(PROBE_RESULT_ID_A),
+    )
+    locked = qualification_run()
+    terminal = completed_terminal()
+    session = RecordingSession(rowcount=1)
+
+    completed = qualification_repository(session).complete(terminal, results)
+
+    assert type(completed) is QualificationRun
+    assert completed.qualification_run_id == locked.qualification_run_id
+    assert completed.status is QualificationRunStatus.COMPLETED
+    assert completed.completed_at == terminal.completed_at
+    assert completed.failure_code is None
+    assert completed.started_at == locked.started_at
+    assert completed.lease_expires_at == locked.lease_expires_at
+    assert completed.profile_version == PROFILE_VERSION
+    assert completed.probe_result_ids == (PROBE_RESULT_ID_A, PROBE_RESULT_ID_B)
+    assert completed.revision == locked.revision + 1
+
+    statement = only_statement_of_kind(session, "update")
+    assert where_values(statement) == {
+        "qualification_run_id": locked.qualification_run_id,
+        "revision": locked.revision,
+    }
+    assert update_values(statement) == {
+        "status": QualificationRunStatus.COMPLETED,
+        "completed_at": terminal.completed_at,
+        "probe_result_ids": [str(PROBE_RESULT_ID_A), str(PROBE_RESULT_ID_B)],
+        "failure_code": None,
+        "revision": locked.revision + 1,
+    }
+    assert statement_kinds(session) == ["update"]
+    assert session.added == []
+    assert session.deleted == []
+    assert_no_transaction_control(session)
+
+
+def test_qualification_complete_associates_canonical_probe_result_ids() -> None:
+    results = (
+        probe_result(PROBE_RESULT_ID_B, probe_id="python.version"),
+        probe_result(PROBE_RESULT_ID_A),
+        probe_result(PROBE_RESULT_ID_B, probe_id="python.version"),
+    )
+    terminal = completed_terminal(status=QualificationRunStatus.FAILED)
+    session = RecordingSession(rowcount=1)
+
+    completed = qualification_repository(session).complete(terminal, results)
+
+    assert completed.probe_result_ids == (PROBE_RESULT_ID_A, PROBE_RESULT_ID_B)
+    assert completed.status is QualificationRunStatus.FAILED
+    assert completed.failure_code is CapabilityFailureCode.QUALIFICATION_FAILED
+
+    values = update_values(only_statement_of_kind(session, "update"))
+    assert values["probe_result_ids"] == [
+        str(PROBE_RESULT_ID_A),
+        str(PROBE_RESULT_ID_B),
+    ]
+    assert values["failure_code"] is CapabilityFailureCode.QUALIFICATION_FAILED
+    assert values["revision"] == terminal.revision + 1
+
+
+def test_qualification_complete_never_reacquires_or_renews_the_lease() -> None:
+    session = RecordingSession(rowcount=1)
+
+    qualification_repository(session).complete(
+        completed_terminal(),
+        (probe_result(PROBE_RESULT_ID_A),),
+    )
+
+    assert statement_kinds(session) == ["update"]
+    statement = only_statement_of_kind(session, "update")
+    assert set(update_values(statement)) == {
+        "status",
+        "completed_at",
+        "probe_result_ids",
+        "failure_code",
+        "revision",
+    }
+    assert where_values(statement)["revision"] == 1
+    assert session.scalar_statements == []
+    assert session.added == []
+    assert_no_transaction_control(session)
+
+
+def test_qualification_complete_zero_rows_raises_without_retry_or_overwrite(
+) -> None:
+    session = RecordingSession(rowcount=0)
+
+    with pytest.raises(OptimisticConcurrencyError) as captured:
+        qualification_repository(session).complete(completed_terminal(), ())
+
+    assert str(captured.value) == "qualification revision changed"
+    assert len(statements_of_kind(session, "update")) == 1
+    assert session.statements[0] is session.statements[-1]
+    assert session.added == []
+    assert session.deleted == []
+
+
+def test_qualification_complete_maps_through_the_explicit_mapper(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mapped: list[object] = []
+    patch_mapper(monkeypatch, QualificationRunMapper, "to_row", mapped)
+    session = RecordingSession(rowcount=1)
+
+    completed = qualification_repository(session).complete(
+        completed_terminal(),
+        (),
+    )
+
+    assert mapped[0] is completed
+    assert update_values(only_statement_of_kind(session, "update"))[
+        "probe_result_ids"
+    ] == []
+
+
+def test_qualification_repository_public_surface_matches_the_committed_port(
+) -> None:
+    public = {
+        name for name in vars(SqlQualificationRepository) if not name.startswith("_")
+    }
+    assert public == set(QUALIFICATION_PUBLIC_METHODS)
+    for name in QUALIFICATION_PUBLIC_METHODS:
+        implementation = inspect.signature(
+            getattr(SqlQualificationRepository, name),
+        )
+        assert implementation == inspect.signature(
+            getattr(QualificationRepository, name),
+        ), name
+        assert "expected_revision" not in str(implementation), name
+
+
+def test_qualification_claim_signature_takes_the_profile_version_and_no_clock(
+) -> None:
+    signature = inspect.signature(SqlQualificationRepository.claim)
+
+    assert tuple(signature.parameters) == (
+        "self",
+        "key",
+        "run_id",
+        "profile_version",
+        "started_at",
+        "lease_expires_at",
+    )
+    assert "now" not in signature.parameters
+    for name, parameter in signature.parameters.items():
+        assert parameter.default is inspect.Parameter.empty, name
+        if name != "self":
+            assert parameter.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD, name
+    assert signature.parameters["profile_version"].annotation == "str"
+    assert signature.parameters["started_at"].annotation == "datetime"
+    assert signature.parameters["lease_expires_at"].annotation == "datetime"
+    assert signature.return_annotation == "QualificationRun"
+
+
+def test_qualification_repository_returns_only_domain_contracts() -> None:
+    forbidden = (
+        "sqlalchemy",
+        "Session",
+        "Connection",
+        "typing.Any",
+        "<class 'object'>",
+        "list[",
+        "dict[",
+    )
+    for name in QUALIFICATION_PUBLIC_METHODS:
+        rendered = " ".join(
+            str(value)
+            for value in get_type_hints(
+                getattr(SqlQualificationRepository, name),
+            ).values()
+        )
+        assert all(token not in rendered for token in forbidden), (name, rendered)
+
+
+def test_qualification_repository_adds_no_renewal_or_reconciliation_api(
+) -> None:
+    source = Path(repositories.__file__).read_text(encoding="utf-8")
+    for token in QUALIFICATION_FORBIDDEN_SOURCE_TOKENS:
+        assert token not in source, token
+    for token in ("datetime.now", "utcnow", "CURRENT_TIMESTAMP"):
+        assert token not in source, token
+
+
+@pytest.mark.parametrize(
+    "failure",
+    (
+        RuntimeError(DRIVER_TEXT),
+        SQLAlchemyError(DRIVER_TEXT),
+        OperationalError(
+            DRIVER_TEXT,
+            {"password": "task12-secret"},
+            Exception(DRIVER_TEXT),
+        ),
+    ),
+    ids=("runtime", "sqlalchemy", "driver"),
+)
+def test_qualification_claim_read_failures_are_sanitized(
+    failure: Exception,
+) -> None:
+    session = RecordingSession(failure=failure)
+
+    with pytest.raises(OperationalPersistenceError) as captured:
+        claim_key_and_lease(qualification_repository(session))
+
+    assert type(captured.value) is OperationalPersistenceError
+    assert str(captured.value) == "qualification run read failed"
+    assert_error_is_sanitized(captured.value)
+    assert session.added == []
+
+
+def test_qualification_claim_write_failures_are_sanitized() -> None:
+    session = RecordingSession(
+        scalar_results=(None,),
+        failure=RuntimeError(DRIVER_TEXT),
+        failure_methods=("add",),
+    )
+
+    with pytest.raises(OperationalPersistenceError) as captured:
+        claim_key_and_lease(qualification_repository(session))
+
+    assert str(captured.value) == "qualification run write failed"
+    assert_error_is_sanitized(captured.value)
+    assert session.added == []
+
+
+def test_qualification_claim_mapping_failures_are_sanitized(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def failing_to_row(contract: object) -> object:
+        raise ValueError(DRIVER_TEXT)
+
+    monkeypatch.setattr(
+        QualificationRunMapper,
+        "to_row",
+        staticmethod(failing_to_row),
+    )
+    session = RecordingSession(scalar_results=(None,))
+
+    with pytest.raises(OperationalPersistenceError) as captured:
+        claim_key_and_lease(qualification_repository(session))
+
+    assert str(captured.value) == "qualification run mapping failed"
+    assert_error_is_sanitized(captured.value)
+    assert session.added == []
+
+
+def test_qualification_ownership_read_failures_are_sanitized() -> None:
+    session = RecordingSession(failure=RuntimeError(DRIVER_TEXT))
+
+    with pytest.raises(OperationalPersistenceError) as captured:
+        qualification_repository(session).require_owned_live_run_for_update(
+            RUN_ID,
+            STARTED_AT,
+        )
+
+    assert str(captured.value) == "qualification run read failed"
+    assert_error_is_sanitized(captured.value)
+
+
+def test_qualification_ownership_mapping_failures_are_sanitized() -> None:
+    malformed = QualificationRunMapper.to_row(qualification_run())
+    malformed.status = DRIVER_TEXT
+    session = RecordingSession(scalar_results=(malformed,))
+
+    with pytest.raises(OperationalPersistenceError) as captured:
+        qualification_repository(session).require_owned_live_run_for_update(
+            RUN_ID,
+            STARTED_AT,
+        )
+
+    assert str(captured.value) == "qualification run mapping failed"
+    assert_error_is_sanitized(captured.value)
+    assert session.added == []
+
+
+def test_qualification_probe_result_failures_are_sanitized() -> None:
+    read_session = RecordingSession(failure=RuntimeError(DRIVER_TEXT))
+
+    with pytest.raises(OperationalPersistenceError) as captured:
+        qualification_repository(read_session).add_results((probe_result(),))
+
+    assert str(captured.value) == "probe result read failed"
+    assert_error_is_sanitized(captured.value)
+
+    write_session = RecordingSession(
+        scalar_results=(None,),
+        failure=RuntimeError(DRIVER_TEXT),
+        failure_methods=("add",),
+    )
+
+    with pytest.raises(OperationalPersistenceError) as captured_write:
+        qualification_repository(write_session).add_results((probe_result(),))
+
+    assert str(captured_write.value) == "probe result write failed"
+    assert_error_is_sanitized(captured_write.value)
+    assert write_session.added == []
+
+
+def test_qualification_assessment_failures_are_sanitized() -> None:
+    read_session = RecordingSession(failure=RuntimeError(DRIVER_TEXT))
+
+    with pytest.raises(OperationalPersistenceError) as captured:
+        qualification_repository(read_session).add_assessment(ASSESSMENT)
+
+    assert str(captured.value) == "capability assessment read failed"
+    assert_error_is_sanitized(captured.value)
+
+    write_session = RecordingSession(
+        scalar_results=(None,),
+        failure=RuntimeError(DRIVER_TEXT),
+        failure_methods=("add",),
+    )
+
+    with pytest.raises(OperationalPersistenceError) as captured_write:
+        qualification_repository(write_session).add_assessment(ASSESSMENT)
+
+    assert str(captured_write.value) == "capability assessment write failed"
+    assert_error_is_sanitized(captured_write.value)
+    assert write_session.added == []
+
+
+def test_qualification_complete_failures_are_sanitized() -> None:
+    session = RecordingSession(rowcount=1, failure=RuntimeError(DRIVER_TEXT))
+
+    with pytest.raises(OperationalPersistenceError) as captured:
+        qualification_repository(session).complete(completed_terminal(), ())
+
+    assert str(captured.value) == "qualification run write failed"
+    assert_error_is_sanitized(captured.value)
+
+
+def test_qualification_typed_persistence_errors_are_preserved() -> None:
+    failure = OptimisticConcurrencyError("qualification revision changed")
+    session = RecordingSession(failure=failure)
+
+    with pytest.raises(OptimisticConcurrencyError) as captured:
+        qualification_repository(session).require_owned_live_run_for_update(
+            RUN_ID,
+            STARTED_AT,
+        )
+
+    assert captured.value is failure
