@@ -55,6 +55,7 @@ EVALUATION_ID = UUID("00000000-0000-0000-0000-000000000202")
 REPORT_ID = UUID("00000000-0000-0000-0000-000000000203")
 CAPABILITY_ID = "runtime.python"
 PROVIDER = "sha256:" + "a" * 64
+PROFILE_VERSION = "qualification-profile-v2"
 
 
 def make_record(revision: int = 1) -> CapabilityRecord:
@@ -86,12 +87,13 @@ def make_result() -> ProbeResult:
     )
 
 
-def make_run(lease: datetime) -> QualificationRun:
+def make_run(lease: datetime, profile_version: str) -> QualificationRun:
     return QualificationRun.model_construct(
         qualification_run_id=RUN_ID,
         capability_id=CAPABILITY_ID,
         worker_id=WORKER_ID,
         provider_reference=PROVIDER,
+        profile_version=profile_version,
         started_at=NOW,
         lease_expires_at=lease,
         revision=1,
@@ -169,11 +171,18 @@ class FakeQualificationRepository:
         self.results: tuple[ProbeResult, ...] = ()
         self.assessments: tuple[CapabilityAssessment, ...] = ()
 
-    def claim(self, key: CapabilityKey, run_id: UUID, started_at: datetime, lease_expires_at: datetime) -> QualificationRun:
+    def claim(
+        self,
+        key: CapabilityKey,
+        run_id: UUID,
+        profile_version: str,
+        started_at: datetime,
+        lease_expires_at: datetime,
+    ) -> QualificationRun:
         del key, run_id, started_at
         if self.run is not None:
             raise ClaimUnavailableError("qualification already claimed")
-        self.run = make_run(lease_expires_at)
+        self.run = make_run(lease_expires_at, profile_version)
         return self.run
 
     def require_owned_live_run_for_update(self, run_id: UUID, now: datetime) -> QualificationRun:
@@ -369,8 +378,25 @@ def test_repository_protocol_signatures_use_existing_contracts() -> None:
     assert get_type_hints(QualificationRepository.add_results)["results"] == tuple[ProbeResult, ...]
     assert get_type_hints(QualificationRepository.complete)["run"] is QualificationRun
     qualification_claim = inspect.signature(QualificationRepository.claim).parameters
-    assert tuple(qualification_claim) == ("self", "key", "run_id", "started_at", "lease_expires_at")
+    assert tuple(qualification_claim) == (
+        "self",
+        "key",
+        "run_id",
+        "profile_version",
+        "started_at",
+        "lease_expires_at",
+    )
     assert "now" not in qualification_claim
+    qualification_hints = get_type_hints(QualificationRepository.claim)
+    assert qualification_hints == {
+        "key": CapabilityKey,
+        "run_id": UUID,
+        "profile_version": str,
+        "started_at": datetime,
+        "lease_expires_at": datetime,
+        "return": QualificationRun,
+    }
+    assert qualification_claim["profile_version"].default is inspect.Parameter.empty
     assert qualification_claim["started_at"].default is inspect.Parameter.empty
     assert qualification_claim["lease_expires_at"].default is inspect.Parameter.empty
     qualification_live_check = inspect.signature(QualificationRepository.require_owned_live_run_for_update).parameters
@@ -422,7 +448,15 @@ def test_append_only_repository_accepts_first_append_and_rejects_conflict() -> N
 
 def test_qualification_claim_persists_service_supplied_120_second_lease() -> None:
     repository = FakeQualificationRepository()
-    run = repository.claim(CapabilityKey(WORKER_ID, CAPABILITY_ID, PROVIDER), RUN_ID, NOW, NOW + timedelta(seconds=120))
+    run = repository.claim(
+        CapabilityKey(WORKER_ID, CAPABILITY_ID, PROVIDER),
+        RUN_ID,
+        PROFILE_VERSION,
+        NOW,
+        NOW + timedelta(seconds=120),
+    )
+    assert run.profile_version == PROFILE_VERSION
+    assert run.revision == 1
     assert run.lease_expires_at - run.started_at == timedelta(seconds=120)
     assert repository.require_owned_live_run_for_update(RUN_ID, NOW) is run
 
@@ -447,7 +481,9 @@ def test_repository_fakes_exercise_existing_domain_contracts() -> None:
     assert capabilities.list_current(WORKER_ID) == (record,)
     capabilities.add_assessment(make_assessment())
     qualifications = FakeQualificationRepository()
-    run = qualifications.claim(key, RUN_ID, NOW, NOW + timedelta(seconds=120))
+    run = qualifications.claim(
+        key, RUN_ID, PROFILE_VERSION, NOW, NOW + timedelta(seconds=120)
+    )
     result = make_result()
     qualifications.add_results((result,))
     qualifications.add_assessment(make_assessment())

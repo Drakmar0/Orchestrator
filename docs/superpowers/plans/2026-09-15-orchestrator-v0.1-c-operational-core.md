@@ -954,7 +954,7 @@ git commit -m "feat: verify operational database schema"
 - Consumes: Task 8 ports, Task 9 mappers, and an injected SQLAlchemy session factory.
 - Produces: PostgreSQL repository implementations and `SqlAlchemyOperationalUnitOfWork`.
 
-`QualificationRepository.claim(key, run_id, started_at, lease_expires_at)` and `ReadinessRepository.claim(system_identity_id, worker_id, evaluation_id, started_at, lease_expires_at)` use `started_at` as both the new claim timestamp and the authoritative instant for evaluating an existing claim. An existing lease is live when `lease_expires_at > started_at` and expired when `lease_expires_at <= started_at`; claim acquisition never reads an implicit clock. The later `require_owned_live_*_for_update(..., now)` operations keep their explicit `now` parameter.
+`QualificationRepository.claim(key, run_id, profile_version, started_at, lease_expires_at)` receives the profile version selected by `QualificationEngine` and persists that exact value in the new `QualificationRun`; it never derives, defaults, normalizes, or selects the version from `CapabilityKey`, `CapabilityRecord`, a catalog, or a constant. `CapabilityRecord.qualification_profile_version` may legitimately be `None` before qualification. This claim and `ReadinessRepository.claim(system_identity_id, worker_id, evaluation_id, started_at, lease_expires_at)` use `started_at` as both the new claim timestamp and the authoritative instant for evaluating an existing claim. An existing lease is live when `lease_expires_at > started_at` and expired when `lease_expires_at <= started_at`; claim acquisition never reads an implicit clock. The later `require_owned_live_*_for_update(..., now)` operations keep their explicit `now` parameter.
 
 `ReadinessRepository.add_report(report)` persists the report row and its evidence JSON. `ReadinessRepository.add_checks(report_id, checks)` persists child rows using the supplied `report_id`; there is no `add_evidence` operation and no repository-local current-report context.
 
@@ -1645,7 +1645,13 @@ def start(self, key: CapabilityKey, profile_version: str) -> QualificationRun:
     now = self._utc_clock()
     with self._uow_factory() as uow:
         current = uow.capabilities.require_for_update(key)
-        run = uow.qualifications.claim(key, self._run_id_factory(), now, self._lease_until(now))
+        run = uow.qualifications.claim(
+            key,
+            self._run_id_factory(),
+            profile_version,
+            now,
+            self._lease_until(now),
+        )
         uow.capabilities.put(to_pending(current), expected_revision=current.revision)
         uow.commit()
         return run

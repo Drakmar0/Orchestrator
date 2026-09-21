@@ -65,6 +65,7 @@ class QualificationRepository(Protocol):
         self,
         key: CapabilityKey,
         run_id: UUID,
+        profile_version: str,
         started_at: datetime,
         lease_expires_at: datetime,
     ) -> QualificationRun: ...

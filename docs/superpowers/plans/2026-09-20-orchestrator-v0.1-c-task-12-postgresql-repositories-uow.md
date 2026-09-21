@@ -143,8 +143,8 @@ git commit -m "feat: add operational capability repository"
 - Test: `tests/infrastructure/operational/postgresql/test_repositories_unit.py`
 
 **Interfaces:**
-- Consumes: qualification/probe contracts, rows, mappers, `CapabilityKey`.
-- Produces: `SqlQualificationRepository.claim`, `require_owned_live_run_for_update`, `add_results`, `add_assessment`, `complete`.
+- Consumes: qualification/probe contracts, rows, mappers, `CapabilityKey`, and the exact `profile_version` selected by `QualificationEngine`.
+- Produces: `SqlQualificationRepository.claim`, `require_owned_live_run_for_update`, `add_results`, `add_assessment`, `complete`. The exact claim signature is `claim(key, run_id, profile_version, started_at, lease_expires_at) -> QualificationRun`; no `now` or default profile version is permitted.
 
 - [ ] **Step 1: Write qualification RED tests**
 
@@ -152,12 +152,16 @@ git commit -m "feat: add operational capability repository"
 def test_qualification_claim_uses_incoming_started_at_at_both_lease_boundaries() -> None:
     with pytest.raises(ClaimUnavailableError):
         repository_with_expiry(STARTED_AT + SECOND).claim(
-            KEY, NEW_RUN_ID, STARTED_AT, LEASE_EXPIRES_AT,
+            KEY, NEW_RUN_ID, PROFILE_VERSION, STARTED_AT, LEASE_EXPIRES_AT,
         )
     repository = repository_with_expiry(STARTED_AT)
-    claimed = repository.claim(KEY, NEW_RUN_ID, STARTED_AT, LEASE_EXPIRES_AT)
+    claimed = repository.claim(
+        KEY, NEW_RUN_ID, PROFILE_VERSION, STARTED_AT, LEASE_EXPIRES_AT,
+    )
     assert repository.superseded_status is QualificationRunStatus.ABANDONED
     assert claimed.qualification_run_id == NEW_RUN_ID
+    assert claimed.profile_version == PROFILE_VERSION
+    assert claimed.revision == 1
 
 
 def test_owned_live_run_locks_and_rejects_expiry_equality() -> None:
@@ -167,7 +171,7 @@ def test_owned_live_run_locks_and_rejects_expiry_equality() -> None:
     assert repository.session.last_statement._for_update_arg is not None
 ```
 
-Also test no hidden clock, missing/wrong/terminal claim, live ownership, exact creation values, `revision=1`, replacement under one session, tuple results, assessment mapper, completion, no expected-revision parameter, no renew method, and no auto-commit. Apply the append-only three-case matrix independently to `add_results` (for every `ProbeResult` ID) and `add_assessment`: new IDs insert once; identical canonical retries are no-ops; divergent same-ID retries raise `AppendOnlyConflictError`; no existing result or assessment is updated, deleted, or replaced.
+Also test no hidden clock, missing/wrong/terminal claim, live ownership, exact creation values, exact preservation of the supplied `profile_version`, `revision=1`, replacement under one session, tuple results, assessment mapper, completion, no expected-revision parameter, no renew method, no profile catalog lookup/default/constant/derivation, and no auto-commit. Apply the append-only three-case matrix independently to `add_results` (for every `ProbeResult` ID) and `add_assessment`: new IDs insert once; identical canonical retries are no-ops; divergent same-ID retries raise `AppendOnlyConflictError`; no existing result or assessment is updated, deleted, or replaced.
 
 - [ ] **Step 2: Run RED**
 
@@ -186,7 +190,7 @@ if existing is not None:
 self._session.add(QualificationRunMapper.to_row(new_claim))
 ```
 
-Only incoming `started_at` decides acquisition liveness. The later ownership method uses explicit `now`. `complete` updates the already locked/validated run in the caller transaction and never renews, reacquires, or commits. Result and assessment inserts use canonical equality for deterministic idempotent retries and raise `AppendOnlyConflictError` on same-ID divergence without mutating the persisted row.
+Only incoming `started_at` decides acquisition liveness. The supplied `profile_version` is persisted exactly in the new `QualificationRun`, whose initial `revision` is `1`; the repository never derives or selects the version. The later ownership method uses explicit `now`. `complete` updates the already locked/validated run in the caller transaction and never renews, reacquires, or commits. Result and assessment inserts use canonical equality for deterministic idempotent retries and raise `AppendOnlyConflictError` on same-ID divergence without mutating the persisted row.
 
 - [ ] **Step 4: Run GREEN and regressions**
 

@@ -192,6 +192,8 @@ CLAIMED RECORD     → lease + row lock + validación de finalización
 
 `QualificationRepository` y `ReadinessRepository` comparten el mismo modelo conceptual de claim. `claim(...)` es la adquisición atómica de una propiedad temporal: crea o adquiere el claim cuando está permitido, rechaza un claim vivo incompatible con `ClaimUnavailableError` y no depende de una secuencia SELECT-then-INSERT en Python, propensa a carreras. La duración del lease es policy de la capa de servicio: el repositorio recibe `started_at` y `lease_expires_at` como valores explícitos y no decide internamente `now + 120 seconds` ni depende de un reloj de sistema implícito para la validez del lease.
 
+La selección del `QualificationProfile` pertenece al `QualificationEngine`. Por ello, `QualificationRepository.claim(key, run_id, profile_version, started_at, lease_expires_at)` recibe `profile_version` explícitamente y persiste exactamente ese valor en el nuevo `QualificationRun`; no lo deriva de `CapabilityKey`, `CapabilityRecord`, un catálogo, una constante ni un default, y no lo normaliza ni sustituye. `CapabilityRecord.qualification_profile_version` puede ser legítimamente `None` antes de la qualification. La selección del profile, la persistencia del claim y el estado actual de la capability son responsabilidades distintas.
+
 `started_at` es tanto el timestamp inicial del nuevo claim como el instante autoritativo de evaluación durante su adquisición. Si el claim incompatible existente cumple `existing.lease_expires_at > started_at`, sigue vivo y `claim(...)` produce `ClaimUnavailableError`. Si cumple `existing.lease_expires_at <= started_at`, está vencido: el repositorio puede reemplazarlo atómicamente, marca el record superseded como `ABANDONED` y adquiere el nuevo claim. `claim(...)` no usa `datetime.now()`, `utcnow()`, `CURRENT_TIMESTAMP` ni otra fuente temporal oculta para decidir vigencia.
 
 `require_owned_live_run_for_update(..., now)` y `require_owned_live_claim_for_update(..., now)` localizan el record reclamado exacto, adquieren el row lock necesario, verifican existencia, estado activo vigente y lease vivo en el `now` suministrado, y lo devuelven sólo si sigue siendo legítimamente finalizable. Nunca renuevan, extienden, reviven, reasignan ni recuperan silenciosamente.
@@ -608,7 +610,7 @@ Decisiones nunca dependen del texto de una excepción. Discovery failure, probe 
 
 El engine no mantiene una transacción PostgreSQL abierta durante la ejecución de procesos externos. El flujo exacto es:
 
-1. en una primera UoW, adquirir el claim, crear `QualificationRun(CLAIMED)`, actualizar el record a `QUALIFICATION_PENDING` y hacer commit;
+1. en una primera UoW, seleccionar el `QualificationProfile`, pasar su `profile_version` explícitamente a `QualificationRepository.claim`, crear `QualificationRun(CLAIMED, profile_version=profile_version, revision=1)`, actualizar el record a `QUALIFICATION_PENDING` y hacer commit;
 2. ejecutar los probes fuera de esa transacción, una invocación a la vez, dentro del lease fijo de 120 seconds;
 3. en una segunda UoW, bloquear y verificar que `qualification_run_id` conserva el claim y que el lease sigue vigente;
 4. en esa UoW, persistir los `ProbeResult`, el assessment append-only, el record resultante y `QualificationRun(COMPLETED)`, y hacer commit;
