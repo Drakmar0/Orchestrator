@@ -687,7 +687,7 @@ def test_repository_update_requires_expected_revision() -> None:
         repository.put(UPDATED_PYTHON, expected_revision=99)
 ```
 
-Exercise every method signature with concrete immutable contracts. Include get/list/add/put, fixed 120-second claims, terminal run updates, report existence, append-only histories, transition updates, and audit append. No lease-renewal port belongs to V0.1-C.
+Exercise every method signature with concrete immutable contracts. Include get/list/add/put, fixed 120-second claims, terminal run updates, report existence, append-only histories, transition updates, and audit append. Both `claim(...)` signatures receive `started_at` and `lease_expires_at` without `now`; `started_at` is the authoritative acquisition-time liveness instant, while both `require_owned_live_*_for_update(..., now)` methods retain explicit `now`. `ReadinessRepository.add_report(report)` owns persistence of `report.evidence`, `add_checks(report_id, checks)` requires the explicit association key, and no `add_evidence` method exists. No lease-renewal port belongs to V0.1-C.
 
 - [ ] **Step 2: Run RED**
 
@@ -954,6 +954,10 @@ git commit -m "feat: verify operational database schema"
 - Consumes: Task 8 ports, Task 9 mappers, and an injected SQLAlchemy session factory.
 - Produces: PostgreSQL repository implementations and `SqlAlchemyOperationalUnitOfWork`.
 
+`QualificationRepository.claim(key, run_id, started_at, lease_expires_at)` and `ReadinessRepository.claim(system_identity_id, worker_id, evaluation_id, started_at, lease_expires_at)` use `started_at` as both the new claim timestamp and the authoritative instant for evaluating an existing claim. An existing lease is live when `lease_expires_at > started_at` and expired when `lease_expires_at <= started_at`; claim acquisition never reads an implicit clock. The later `require_owned_live_*_for_update(..., now)` operations keep their explicit `now` parameter.
+
+`ReadinessRepository.add_report(report)` persists the report row and its evidence JSON. `ReadinessRepository.add_checks(report_id, checks)` persists child rows using the supplied `report_id`; there is no `add_evidence` operation and no repository-local current-report context.
+
 - [ ] **Step 1: Write session-double RED tests**
 
 ```python
@@ -970,7 +974,7 @@ def test_exit_without_commit_rolls_back(session_factory) -> None:
     assert session_factory.session.rollbacks == 1
 ```
 
-Test all repository methods with fake SQLAlchemy result objects, mapper calls, typed errors, session ownership, and bootstrap repository exclusion.
+Test all repository methods with fake SQLAlchemy result objects, mapper calls, typed errors, session ownership, and bootstrap repository exclusion. Pin claim liveness at both boundaries (`existing.lease_expires_at > started_at` rejects; equality and earlier expiry permit atomic replacement and mark the superseded row `ABANDONED`). Pin `add_report(report)` evidence persistence and `add_checks(report_id, checks)` association, and assert that no hidden last-report state or separate evidence-writing path exists.
 
 - [ ] **Step 2: Run RED**
 
@@ -995,6 +999,8 @@ class SqlAlchemyOperationalUnitOfWork:
 ```
 
 Translate SQLAlchemy/driver errors once at the adapter boundary. Do not catch typed domain errors and rewrite them as generic failures.
+
+Implement claim acquisition as one database-authoritative atomic operation: reject a live incompatible row using the incoming `started_at`, or replace an expired row while marking it `ABANDONED`, without reading a system clock. Persist report evidence only through `add_report(report)` and require the explicit `report_id` in `add_checks(report_id, checks)`.
 
 The audit repository persists exactly the closed C6 taxonomy through the Task 9 mappers: it maps the ten `OperationalAuditEventType` values and the fifteen `OperationalAuditCode` values verbatim and introduces no additional event type, alias, generic publication-failure member, or nullable-ID relaxation.
 
@@ -1044,7 +1050,7 @@ def test_append_only_retry_requires_identical_canonical_content() -> None:
         repository.add(ASSESSMENT.model_copy(update={"resulting_status": CapabilityRecordStatus.DEGRADED}))
 ```
 
-Cover capability records, qualification/readiness runs, transition rows, assessments, results, reports, checks, decisions, and audit records.
+Cover capability records, qualification/readiness runs, transition rows, assessments, results, reports (including their evidence JSON), explicitly report-associated checks, decisions, and audit records. There is no standalone append-only evidence operation.
 
 - [ ] **Step 2: Run RED**
 

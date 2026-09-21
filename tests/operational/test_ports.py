@@ -21,7 +21,6 @@ from orchestrator.operational.contracts.audit import (
     OperationalAuditRecord,
 )
 from orchestrator.operational.contracts.capabilities import CapabilityAssessment, CapabilityRecord
-from orchestrator.operational.contracts.common import EvidenceEntry
 from orchestrator.operational.contracts.qualification import ProbeDefinition, ProbeResult, QualificationRun
 from orchestrator.operational.contracts.readiness import (
     OperationalReadinessReport,
@@ -197,8 +196,7 @@ class FakeReadinessRepository:
     def __init__(self) -> None:
         self.evaluation: ReadinessEvaluationRecord | None = None
         self.reports: tuple[OperationalReadinessReport, ...] = ()
-        self.checks: tuple[ReadinessCheck, ...] = ()
-        self.evidence: tuple[EvidenceEntry, ...] = ()
+        self.checks: tuple[tuple[UUID, tuple[ReadinessCheck, ...]], ...] = ()
 
     def claim(self, system_identity_id: UUID, worker_id: UUID, evaluation_id: UUID, started_at: datetime, lease_expires_at: datetime) -> ReadinessEvaluationRecord:
         del system_identity_id, worker_id, evaluation_id, started_at
@@ -218,11 +216,8 @@ class FakeReadinessRepository:
         if report not in self.reports:
             self.reports += (report,)
 
-    def add_checks(self, checks: tuple[ReadinessCheck, ...]) -> None:
-        self.checks += checks
-
-    def add_evidence(self, evidence: tuple[EvidenceEntry, ...]) -> None:
-        self.evidence += evidence
+    def add_checks(self, report_id: UUID, checks: tuple[ReadinessCheck, ...]) -> None:
+        self.checks += ((report_id, checks),)
 
     def complete(self, evaluation: ReadinessEvaluationRecord, report: OperationalReadinessReport) -> ReadinessEvaluationRecord:
         self.evaluation = evaluation
@@ -365,7 +360,7 @@ def test_capability_key_rejects_empty_identifiers(capability_id: str, provider_r
 def test_repository_protocols_expose_only_approved_methods() -> None:
     assert method_names(CapabilityRepository) == {"get", "require", "require_for_update", "list_current", "add", "put", "add_assessment"}
     assert method_names(QualificationRepository) == {"claim", "require_owned_live_run_for_update", "add_results", "add_assessment", "complete"}
-    assert method_names(ReadinessRepository) == {"claim", "require_owned_live_claim_for_update", "add_report", "add_checks", "add_evidence", "complete", "get", "exists"}
+    assert method_names(ReadinessRepository) == {"claim", "require_owned_live_claim_for_update", "add_report", "add_checks", "complete", "get", "exists"}
     assert method_names(ReadyGateRepository) == {"add_decision", "get_decision", "add_transition", "get_transition", "require", "list_pending", "put_transition"}
     assert method_names(OperationalAuditRepository) == {"append", "get", "query"}
 
@@ -373,8 +368,33 @@ def test_repository_protocols_expose_only_approved_methods() -> None:
 def test_repository_protocol_signatures_use_existing_contracts() -> None:
     assert get_type_hints(QualificationRepository.add_results)["results"] == tuple[ProbeResult, ...]
     assert get_type_hints(QualificationRepository.complete)["run"] is QualificationRun
+    qualification_claim = inspect.signature(QualificationRepository.claim).parameters
+    assert tuple(qualification_claim) == ("self", "key", "run_id", "started_at", "lease_expires_at")
+    assert "now" not in qualification_claim
+    assert qualification_claim["started_at"].default is inspect.Parameter.empty
+    assert qualification_claim["lease_expires_at"].default is inspect.Parameter.empty
+    qualification_live_check = inspect.signature(QualificationRepository.require_owned_live_run_for_update).parameters
+    assert tuple(qualification_live_check) == ("self", "run_id", "now")
+
+    readiness_claim = inspect.signature(ReadinessRepository.claim).parameters
+    assert tuple(readiness_claim) == (
+        "self", "system_identity_id", "worker_id", "evaluation_id", "started_at", "lease_expires_at",
+    )
+    assert "now" not in readiness_claim
+    assert readiness_claim["started_at"].default is inspect.Parameter.empty
+    assert readiness_claim["lease_expires_at"].default is inspect.Parameter.empty
+    readiness_live_check = inspect.signature(ReadinessRepository.require_owned_live_claim_for_update).parameters
+    assert tuple(readiness_live_check) == ("self", "evaluation_id", "now")
+
+    add_report_hints = get_type_hints(ReadinessRepository.add_report)
+    assert add_report_hints == {"report": OperationalReadinessReport, "return": type(None)}
+    add_checks_hints = get_type_hints(ReadinessRepository.add_checks)
+    assert add_checks_hints == {
+        "report_id": UUID,
+        "checks": tuple[ReadinessCheck, ...],
+        "return": type(None),
+    }
     assert get_type_hints(ReadinessRepository.add_checks)["checks"] == tuple[ReadinessCheck, ...]
-    assert get_type_hints(ReadinessRepository.add_evidence)["evidence"] == tuple[EvidenceEntry, ...]
     assert get_type_hints(ReadinessRepository.claim)["return"] is ReadinessEvaluationRecord
     assert get_type_hints(OperationalAuditRepository.query)["return"] == tuple[OperationalAuditRecord, ...]
     assert inspect.signature(CapabilityRepository.put).parameters["expected_revision"].kind is inspect.Parameter.KEYWORD_ONLY
@@ -436,8 +456,7 @@ def test_repository_fakes_exercise_existing_domain_contracts() -> None:
     evaluation = readiness.claim(SYSTEM_ID, WORKER_ID, EVALUATION_ID, NOW, NOW + timedelta(seconds=120))
     report = make_report()
     readiness.add_report(report)
-    readiness.add_checks(())
-    readiness.add_evidence(())
+    readiness.add_checks(REPORT_ID, ())
     assert readiness.complete(evaluation, report) is evaluation
     assert readiness.get(REPORT_ID) is report and readiness.exists(REPORT_ID)
 

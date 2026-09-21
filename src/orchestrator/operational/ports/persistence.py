@@ -17,7 +17,6 @@ from orchestrator.operational.contracts.capabilities import (
     CapabilityAssessment,
     CapabilityRecord,
 )
-from orchestrator.operational.contracts.common import EvidenceEntry
 from orchestrator.operational.contracts.qualification import (
     ProbeResult,
     QualificationRun,
@@ -98,8 +97,11 @@ class ReadinessRepository(Protocol):
         now: datetime,
     ) -> ReadinessEvaluationRecord: ...
     def add_report(self, report: OperationalReadinessReport) -> None: ...
-    def add_checks(self, checks: tuple[ReadinessCheck, ...]) -> None: ...
-    def add_evidence(self, evidence: tuple[EvidenceEntry, ...]) -> None: ...
+    def add_checks(
+        self,
+        report_id: UUID,
+        checks: tuple[ReadinessCheck, ...],
+    ) -> None: ...
     def complete(
         self,
         evaluation: ReadinessEvaluationRecord,

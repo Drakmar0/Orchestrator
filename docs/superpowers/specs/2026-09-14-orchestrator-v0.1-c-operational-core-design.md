@@ -95,7 +95,7 @@ PostgreSQL es autoridad para:
 - historial de capability assessments;
 - qualification runs y probe results;
 - observaciones operacionales;
-- readiness reports, checks y evidence;
+- readiness reports con su evidence y checks asociados explícitamente;
 - decisiones del Ready Gate;
 - ready transition records;
 - incidentes y registros de auditoría operacionales.
@@ -190,7 +190,9 @@ CLAIMED RECORD     → lease + row lock + validación de finalización
 
 ### Claims y leases
 
-`QualificationRepository` y `ReadinessRepository` comparten el mismo modelo conceptual de claim. `claim(...)` es la adquisición atómica de una propiedad temporal: crea o adquiere el claim cuando está permitido, rechaza un claim vivo incompatible con `ClaimUnavailableError` y no depende de una secuencia SELECT-then-INSERT en Python, propensa a carreras. La duración del lease es policy de la capa de servicio: el repositorio recibe `started_at`, `lease_expires_at` y `now` como valores explícitos y no decide internamente `now + 120 seconds` ni depende de un reloj de sistema implícito para la validez del lease.
+`QualificationRepository` y `ReadinessRepository` comparten el mismo modelo conceptual de claim. `claim(...)` es la adquisición atómica de una propiedad temporal: crea o adquiere el claim cuando está permitido, rechaza un claim vivo incompatible con `ClaimUnavailableError` y no depende de una secuencia SELECT-then-INSERT en Python, propensa a carreras. La duración del lease es policy de la capa de servicio: el repositorio recibe `started_at` y `lease_expires_at` como valores explícitos y no decide internamente `now + 120 seconds` ni depende de un reloj de sistema implícito para la validez del lease.
+
+`started_at` es tanto el timestamp inicial del nuevo claim como el instante autoritativo de evaluación durante su adquisición. Si el claim incompatible existente cumple `existing.lease_expires_at > started_at`, sigue vivo y `claim(...)` produce `ClaimUnavailableError`. Si cumple `existing.lease_expires_at <= started_at`, está vencido: el repositorio puede reemplazarlo atómicamente, marca el record superseded como `ABANDONED` y adquiere el nuevo claim. `claim(...)` no usa `datetime.now()`, `utcnow()`, `CURRENT_TIMESTAMP` ni otra fuente temporal oculta para decidir vigencia.
 
 `require_owned_live_run_for_update(..., now)` y `require_owned_live_claim_for_update(..., now)` localizan el record reclamado exacto, adquieren el row lock necesario, verifican existencia, estado activo vigente y lease vivo en el `now` suministrado, y lo devuelven sólo si sigue siendo legítimamente finalizable. Nunca renuevan, extienden, reviven, reasignan ni recuperan silenciosamente.
 
@@ -676,7 +678,9 @@ Con PostgreSQL disponible, la evaluación usa transacciones cortas:
 
 1. una UoW adquiere y persiste un claim por `(system_identity_id, worker_id)` con `readiness_run_id` y `lease_expires_at`, y hace commit;
 2. los checks se ejecutan fuera de esa transacción, usando transacciones propias de sólo lectura o rollback cuando corresponda;
-3. una UoW final bloquea y verifica la propiedad y vigencia del claim, persiste report, checks y evidence, marca la evaluación completa y hace commit.
+3. una UoW final bloquea y verifica la propiedad y vigencia del claim, ejecuta `add_report(report)` para persistir el report junto con `report.evidence`, ejecuta `add_checks(report.report_id, report.checks)` para asociar explícitamente sus checks, marca la evaluación completa y hace commit.
+
+`ReadinessRepository` no expone `add_evidence(...)`: la representación de evidence pertenece al `OperationalReadinessReport` y se persiste con `add_report(report)`. `add_checks(report_id, checks)` recibe el `report_id` explícitamente porque `ReadinessCheck` no lo contiene. El repositorio no conserva `_current_report_id`, `last_report_id`, `active_report` ni otro contexto implícito; el orden de llamadas no crea relaciones ocultas.
 
 Sólo una evaluación vigente opera sobre ese par. Un lease vencido se reemplaza atómicamente, la evaluación anterior queda `ABANDONED` y sus resultados no pueden persistirse. El coordinador sólo invoca el Ready Gate después de confirmar que el `report_id` existe en `ReadinessRepository`.
 
@@ -1087,7 +1091,7 @@ Los puertos mínimos son:
 - `CapabilityRepository`: get/list/upsert con expected revision y clear revocation;
 - `CapabilityObservationIngestor`: mapping determinista desde `LocalRuntimeSnapshot` a records operacionales;
 - `QualificationRepository`: claims con lease y runs mutados bajo row lock con revision, sin `expected_revision` en su contrato; results y assessments append-only;
-- `ReadinessRepository`: evaluation claims con lease y evaluaciones mutadas bajo row lock con revision, sin `expected_revision` en su contrato; reports, checks y evidence append-only;
+- `ReadinessRepository`: evaluation claims con lease y evaluaciones mutadas bajo row lock con revision, sin `expected_revision` en su contrato; `add_report(report)` persiste el report con su evidence y `add_checks(report_id, checks)` persiste checks asociados explícitamente, sin API `add_evidence` separada;
 - `ReadyGateRepository`: decisions append-only y transition records versionados;
 - `OperationalAuditRepository`: incidentes sanitizados append-only;
 - `OperationalUnitOfWorkFactory`: una UoW nueva por operación;
