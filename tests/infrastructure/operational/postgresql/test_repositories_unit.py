@@ -16,6 +16,7 @@ real PostgreSQL locking and contention belong to the Task 13 gate.
 from __future__ import annotations
 
 import inspect
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import get_type_hints
@@ -99,6 +100,7 @@ from orchestrator.operational.ports.persistence import (
     CapabilityKey,
     CapabilityRepository,
     ClaimUnavailableError,
+    OperationalAuditRepository,
     OperationalPersistenceError,
     OptimisticConcurrencyError,
     QualificationRepository,
@@ -3025,3 +3027,661 @@ def test_audit_query_maps_every_row_through_the_explicit_mapper(
     audit_repository(session).query()
 
     assert seen == [row_b, row_a]
+
+
+## Task 7 — Mapper Failure Sanitization and Forbidden Infrastructure Guards
+
+NAIVE_UTC_VIOLATION = datetime(2026, 9, 20, 12, 0, tzinfo=timezone(timedelta(hours=2)))
+LOCK_ROW = ReadinessClaimLockRow(
+    system_identity_id=SYSTEM_IDENTITY_ID,
+    worker_id=WORKER_ID,
+)
+
+
+def _failing_to_row(contract: object) -> object:
+    """Replace any ``to_row`` mapper with this failure under monkeypatch."""
+    raise ValueError(DRIVER_TEXT)
+
+
+TO_ROW_FAILURE_CASES = (
+    (
+        "probe-result",
+        ProbeResultMapper,
+        "probe result mapping failed",
+        lambda: RecordingSession(),
+        lambda session: qualification_repository(session).add_results(
+            (probe_result(),),
+        ),
+    ),
+    (
+        "qualification-complete",
+        QualificationRunMapper,
+        "qualification run mapping failed",
+        lambda: RecordingSession(),
+        lambda session: qualification_repository(session).complete(
+            qualification_run(
+                status=QualificationRunStatus.COMPLETED,
+                completed_at=STARTED_AT,
+            ),
+            (probe_result(),),
+        ),
+    ),
+    (
+        "readiness-claim",
+        ReadinessEvaluationRecordMapper,
+        "readiness evaluation mapping failed",
+        lambda: RecordingSession(scalar_results=(LOCK_ROW, None)),
+        lambda session: readiness_claim(readiness_repository(session)),
+    ),
+    (
+        "readiness-report",
+        OperationalReadinessReportMapper,
+        "readiness report mapping failed",
+        lambda: RecordingSession(),
+        lambda session: readiness_repository(session).add_report(REPORT),
+    ),
+    (
+        "readiness-check",
+        ReadinessCheckMapper,
+        "readiness check mapping failed",
+        lambda: RecordingSession(),
+        lambda session: readiness_repository(session).add_checks(
+            REPORT.report_id,
+            REPORT.checks,
+        ),
+    ),
+    (
+        "ready-gate-decision",
+        ReadyGateDecisionMapper,
+        "ready gate decision mapping failed",
+        lambda: RecordingSession(),
+        lambda session: ready_gate_repository(session).add_decision(gate_decision()),
+    ),
+    (
+        "ready-gate-transition",
+        ReadyTransitionRecordMapper,
+        "ready gate transition mapping failed",
+        lambda: RecordingSession(),
+        lambda session: ready_gate_repository(session).add_transition(
+            transition_record(),
+        ),
+    ),
+    (
+        "operational-audit",
+        OperationalAuditMapper,
+        "operational audit record mapping failed",
+        lambda: RecordingSession(),
+        lambda session: audit_repository(session).append(audit_record()),
+    ),
+)
+
+
+@pytest.mark.parametrize(
+    ("name", "mapper", "expected_message", "new_session", "invoke"),
+    TO_ROW_FAILURE_CASES,
+    ids=[case[0] for case in TO_ROW_FAILURE_CASES],
+)
+def test_mapper_to_row_failures_are_sanitized_for_every_persisted_family(
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    mapper: object,
+    expected_message: str,
+    new_session: Callable[[], RecordingSession],
+    invoke: Callable[[RecordingSession], object],
+) -> None:
+    monkeypatch.setattr(mapper, "to_row", staticmethod(_failing_to_row))
+    session = new_session()
+
+    with pytest.raises(OperationalPersistenceError) as captured:
+        invoke(session)
+
+    assert str(captured.value) == expected_message, name
+    assert_error_is_sanitized(captured.value)
+    assert session.added == [], name
+    assert session.deleted == [], name
+
+
+def _malformed_capability_record_observed_at(
+) -> tuple[RecordingSession, Callable[[], object]]:
+    malformed = CapabilityRecordMapper.to_row(RECORD_A)
+    malformed.observed_at = NAIVE_UTC_VIOLATION
+    session = RecordingSession(scalar_results=(malformed,))
+    return session, lambda: repository_for(session).require(KEY_A)
+
+
+def _malformed_capability_assessment_probe_ids(
+) -> tuple[RecordingSession, Callable[[], object]]:
+    malformed = CapabilityAssessmentMapper.to_row(ASSESSMENT)
+    malformed.probe_result_ids = [DRIVER_TEXT]
+    session = RecordingSession(scalar_results=(malformed,))
+    return session, lambda: repository_for(session).add_assessment(ASSESSMENT)
+
+
+def _malformed_qualification_run_probe_ids(
+) -> tuple[RecordingSession, Callable[[], object]]:
+    malformed = QualificationRunMapper.to_row(qualification_run())
+    malformed.probe_result_ids = [DRIVER_TEXT]
+    session = RecordingSession(scalar_results=(malformed,))
+    return session, lambda: qualification_repository(
+        session,
+    ).require_owned_live_run_for_update(RUN_ID, STARTED_AT)
+
+
+def _malformed_probe_result_outcome(
+) -> tuple[RecordingSession, Callable[[], object]]:
+    malformed = ProbeResultMapper.to_row(probe_result())
+    malformed.outcome = DRIVER_TEXT
+    session = RecordingSession(scalar_results=(malformed,))
+    return session, lambda: qualification_repository(session).add_results(
+        (probe_result(),),
+    )
+
+
+def _malformed_readiness_evaluation_report_id(
+) -> tuple[RecordingSession, Callable[[], object]]:
+    malformed = ReadinessEvaluationRecordMapper.to_row(readiness_evaluation())
+    malformed.report_id = DRIVER_TEXT
+    session = RecordingSession(scalar_results=(malformed,))
+    return session, lambda: readiness_repository(
+        session,
+    ).require_owned_live_claim_for_update(EVALUATION_ID, STARTED_AT)
+
+
+def _malformed_readiness_report_evidence(
+) -> tuple[RecordingSession, Callable[[], object]]:
+    report_row, check_rows = OperationalReadinessReportMapper.to_row(REPORT)
+    report_row.evidence = DRIVER_TEXT
+    session = RecordingSession(
+        scalar_results=(report_row,),
+        scalars_results=check_rows,
+    )
+    return session, lambda: readiness_repository(session).get(REPORT.report_id)
+
+
+def _malformed_readiness_check_status(
+) -> tuple[RecordingSession, Callable[[], object]]:
+    report_row, check_rows = OperationalReadinessReportMapper.to_row(REPORT)
+    check_rows[0].status = DRIVER_TEXT
+    session = RecordingSession(
+        scalar_results=(report_row,),
+        scalars_results=check_rows,
+    )
+    return session, lambda: readiness_repository(session).get(REPORT.report_id)
+
+
+def _malformed_readiness_check_evidence(
+) -> tuple[RecordingSession, Callable[[], object]]:
+    malformed = ReadinessCheckMapper.to_row(REPORT.checks[0], report_id=REPORT.report_id)
+    malformed.evidence = DRIVER_TEXT
+    session = RecordingSession(scalar_results=(malformed,))
+    return session, lambda: readiness_repository(session).add_checks(
+        REPORT.report_id,
+        (REPORT.checks[0],),
+    )
+
+
+def _malformed_ready_gate_decision_reason_codes(
+) -> tuple[RecordingSession, Callable[[], object]]:
+    malformed = ReadyGateDecisionMapper.to_row(gate_decision())
+    malformed.reason_codes = [DRIVER_TEXT]
+    session = RecordingSession(scalar_results=(malformed,))
+    return session, lambda: ready_gate_repository(session).get_decision(DECISION_ID)
+
+
+def _malformed_ready_gate_transition_revision(
+) -> tuple[RecordingSession, Callable[[], object]]:
+    malformed = ReadyTransitionRecordMapper.to_row(transition_record())
+    malformed.revision = DRIVER_TEXT
+    session = RecordingSession(scalar_results=(malformed,))
+    return session, lambda: ready_gate_repository(session).get_transition(
+        TRANSITION_ID_A,
+    )
+
+
+def _malformed_operational_audit_provenance(
+) -> tuple[RecordingSession, Callable[[], object]]:
+    malformed = OperationalAuditMapper.to_row(audit_record())
+    malformed.provenance = DRIVER_TEXT
+    session = RecordingSession(scalar_results=(malformed,))
+    return session, lambda: audit_repository(session).get(AUDIT_ID_A)
+
+
+MALFORMED_PERSISTED_ROW_CASES = (
+    (
+        "capability-record-observed-at",
+        "capability record mapping failed",
+        _malformed_capability_record_observed_at,
+    ),
+    (
+        "capability-assessment-probe-ids",
+        "capability assessment mapping failed",
+        _malformed_capability_assessment_probe_ids,
+    ),
+    (
+        "qualification-run-probe-ids",
+        "qualification run mapping failed",
+        _malformed_qualification_run_probe_ids,
+    ),
+    (
+        "probe-result-outcome",
+        "probe result mapping failed",
+        _malformed_probe_result_outcome,
+    ),
+    (
+        "readiness-evaluation-report-id",
+        "readiness evaluation mapping failed",
+        _malformed_readiness_evaluation_report_id,
+    ),
+    (
+        "readiness-report-evidence",
+        "readiness report mapping failed",
+        _malformed_readiness_report_evidence,
+    ),
+    (
+        "readiness-report-check-status",
+        "readiness report mapping failed",
+        _malformed_readiness_check_status,
+    ),
+    (
+        "readiness-check-evidence",
+        "readiness check mapping failed",
+        _malformed_readiness_check_evidence,
+    ),
+    (
+        "ready-gate-decision-reason-codes",
+        "ready gate decision mapping failed",
+        _malformed_ready_gate_decision_reason_codes,
+    ),
+    (
+        "ready-gate-transition-revision",
+        "ready gate transition mapping failed",
+        _malformed_ready_gate_transition_revision,
+    ),
+    (
+        "operational-audit-provenance",
+        "operational audit record mapping failed",
+        _malformed_operational_audit_provenance,
+    ),
+)
+
+
+@pytest.mark.parametrize(
+    ("name", "expected_message", "malformed_case"),
+    MALFORMED_PERSISTED_ROW_CASES,
+    ids=[case[0] for case in MALFORMED_PERSISTED_ROW_CASES],
+)
+def test_persisted_mapper_malformed_rows_are_sanitized_across_families(
+    name: str,
+    expected_message: str,
+    malformed_case: Callable[[], tuple[RecordingSession, Callable[[], object]]],
+) -> None:
+    session, invoke = malformed_case()
+
+    with pytest.raises(OperationalPersistenceError) as captured:
+        invoke()
+
+    assert str(captured.value) == expected_message, name
+    assert_error_is_sanitized(captured.value)
+    assert session.added == [], name
+    assert session.deleted == [], name
+
+
+def _claim_lock_write_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[RecordingSession, Callable[[], object]]:
+    del monkeypatch
+    session = RecordingSession(
+        failure=RuntimeError(DRIVER_TEXT),
+        failure_methods=("execute",),
+    )
+    return session, lambda: readiness_claim(readiness_repository(session))
+
+
+def _claim_lock_read_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[RecordingSession, Callable[[], object]]:
+    del monkeypatch
+    session = RecordingSession(
+        failure=RuntimeError(DRIVER_TEXT),
+        failure_methods=("scalar",),
+    )
+    return session, lambda: readiness_claim(readiness_repository(session))
+
+
+def _claim_evaluation_read_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[RecordingSession, Callable[[], object]]:
+    del monkeypatch
+    session = RecordingSession(
+        failure=RuntimeError(DRIVER_TEXT),
+        failure_methods=("scalar",),
+    )
+    return session, lambda: readiness_repository(
+        session,
+    ).require_owned_live_claim_for_update(EVALUATION_ID, STARTED_AT)
+
+
+def _claim_evaluation_write_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[RecordingSession, Callable[[], object]]:
+    del monkeypatch
+    session = RecordingSession(
+        scalar_results=(LOCK_ROW, None),
+        failure=RuntimeError(DRIVER_TEXT),
+        failure_methods=("add",),
+    )
+    return session, lambda: readiness_claim(readiness_repository(session))
+
+
+def _claim_mapping_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[RecordingSession, Callable[[], object]]:
+    monkeypatch.setattr(
+        ReadinessEvaluationRecordMapper,
+        "to_row",
+        staticmethod(_failing_to_row),
+    )
+    session = RecordingSession(scalar_results=(LOCK_ROW, None))
+    return session, lambda: readiness_claim(readiness_repository(session))
+
+
+READINESS_CLAIM_FAILURE_CASES = (
+    (
+        "lock-write",
+        "readiness claim lock write failed",
+        _claim_lock_write_failure,
+    ),
+    (
+        "lock-read",
+        "readiness claim lock write failed",
+        _claim_lock_read_failure,
+    ),
+    (
+        "evaluation-read",
+        "readiness evaluation read failed",
+        _claim_evaluation_read_failure,
+    ),
+    (
+        "evaluation-write",
+        "readiness evaluation write failed",
+        _claim_evaluation_write_failure,
+    ),
+    (
+        "claim-mapping",
+        "readiness evaluation mapping failed",
+        _claim_mapping_failure,
+    ),
+)
+
+
+@pytest.mark.parametrize(
+    ("name", "expected_message", "failure_case"),
+    READINESS_CLAIM_FAILURE_CASES,
+    ids=[case[0] for case in READINESS_CLAIM_FAILURE_CASES],
+)
+def test_readiness_claim_failures_are_sanitized_at_the_claim_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    expected_message: str,
+    failure_case: Callable[
+        [pytest.MonkeyPatch],
+        tuple[RecordingSession, Callable[[], object]],
+    ],
+) -> None:
+    session, invoke = failure_case(monkeypatch)
+
+    with pytest.raises(OperationalPersistenceError) as captured:
+        invoke()
+
+    assert str(captured.value) == expected_message, name
+    assert_error_is_sanitized(captured.value)
+    assert session.added == [], name
+
+
+@pytest.mark.parametrize(
+    "error_type",
+    (OptimisticConcurrencyError, ClaimUnavailableError, AppendOnlyConflictError),
+)
+@pytest.mark.parametrize(
+    ("name", "invoke"),
+    (
+        (
+            "qualification-results",
+            lambda session: qualification_repository(session).add_results(
+                (probe_result(),),
+            ),
+        ),
+        (
+            "readiness-ownership",
+            lambda session: readiness_repository(
+                session,
+            ).require_owned_live_claim_for_update(EVALUATION_ID, STARTED_AT),
+        ),
+        (
+            "ready-gate-decision",
+            lambda session: ready_gate_repository(session).add_decision(
+                gate_decision(),
+            ),
+        ),
+        (
+            "operational-audit",
+            lambda session: audit_repository(session).append(audit_record()),
+        ),
+    ),
+)
+def test_typed_persistence_errors_are_preserved_unsanitized_across_repositories(
+    name: str,
+    invoke: Callable[[RecordingSession], object],
+    error_type: type[OperationalPersistenceError],
+) -> None:
+    failure = error_type("typed persistence failure")
+    session = RecordingSession(failure=failure)
+
+    with pytest.raises(error_type) as captured:
+        invoke(session)
+
+    assert captured.value is failure, name
+    assert str(captured.value) == "typed persistence failure", name
+    assert session.added == [], name
+
+
+def _append_only_cases() -> tuple:
+    """The three-case append-only matrix of every Task 12 append operation."""
+    return (
+        (
+            "capability-assessment",
+            lambda session: repository_for(session).add_assessment(assessment()),
+            lambda session: repository_for(session).add_assessment(assessment()),
+            lambda session: repository_for(session).add_assessment(
+                assessment(profile_version="9"),
+            ),
+            lambda: CapabilityAssessmentMapper.to_row(assessment()),
+            "capability assessment content conflict",
+        ),
+        (
+            "qualification-results",
+            lambda session: qualification_repository(session).add_results(
+                (probe_result(PROBE_RESULT_ID_B),),
+            ),
+            lambda session: qualification_repository(session).add_results(
+                (probe_result(PROBE_RESULT_ID_B),),
+            ),
+            lambda session: qualification_repository(session).add_results(
+                (probe_result(PROBE_RESULT_ID_B, outcome=ProbeOutcome.TIMEOUT),),
+            ),
+            lambda: ProbeResultMapper.to_row(probe_result(PROBE_RESULT_ID_B)),
+            "probe result content conflict",
+        ),
+        (
+            "qualification-assessment",
+            lambda session: qualification_repository(session).add_assessment(
+                assessment(),
+            ),
+            lambda session: qualification_repository(session).add_assessment(
+                assessment(),
+            ),
+            lambda session: qualification_repository(session).add_assessment(
+                assessment(profile_version="9"),
+            ),
+            lambda: CapabilityAssessmentMapper.to_row(assessment()),
+            "capability assessment content conflict",
+        ),
+        (
+            "readiness-report",
+            lambda session: readiness_repository(session).add_report(
+                readiness_report(),
+            ),
+            lambda session: readiness_repository(session).add_report(
+                readiness_report(),
+            ),
+            lambda session: readiness_repository(session).add_report(
+                readiness_report().model_copy(
+                    update={"warnings": ("configuration_integrity",)},
+                ),
+            ),
+            lambda: OperationalReadinessReportMapper.to_row(readiness_report())[0],
+            "readiness report content conflict",
+        ),
+        (
+            "readiness-check",
+            lambda session: readiness_repository(session).add_checks(
+                REPORT.report_id,
+                (REPORT.checks[0],),
+            ),
+            lambda session: readiness_repository(session).add_checks(
+                REPORT.report_id,
+                (REPORT.checks[0],),
+            ),
+            lambda session: readiness_repository(session).add_checks(
+                REPORT.report_id,
+                (
+                    readiness_check(
+                        REPORT.checks[0].check_id,
+                        status=ReadinessCheckStatus.FAIL,
+                    ),
+                ),
+            ),
+            lambda: ReadinessCheckMapper.to_row(
+                REPORT.checks[0],
+                report_id=REPORT.report_id,
+            ),
+            "readiness check content conflict",
+        ),
+        (
+            "ready-gate-decision",
+            lambda session: ready_gate_repository(session).add_decision(
+                gate_decision(),
+            ),
+            lambda session: ready_gate_repository(session).add_decision(
+                gate_decision(),
+            ),
+            lambda session: ready_gate_repository(session).add_decision(
+                gate_decision().model_copy(
+                    update={
+                        "outcome": ReadyGateOutcome.DENIED,
+                        "reason_codes": (GateDenialCode.REPORT_EXPIRED,),
+                    },
+                ),
+            ),
+            lambda: ReadyGateDecisionMapper.to_row(gate_decision()),
+            "ready gate decision content conflict",
+        ),
+        (
+            "operational-audit",
+            lambda session: audit_repository(session).append(audit_record()),
+            lambda session: audit_repository(session).append(audit_record()),
+            lambda session: audit_repository(session).append(
+                audit_record().model_copy(update={"evidence_reference": PROVIDER_B}),
+            ),
+            lambda: OperationalAuditMapper.to_row(audit_record()),
+            "operational audit record content conflict",
+        ),
+    )
+
+
+APPEND_ONLY_CASES = _append_only_cases()
+
+
+@pytest.mark.parametrize(
+    (
+        "name",
+        "insert_new",
+        "retry_identical",
+        "retry_divergent",
+        "persisted_row",
+        "conflict_message",
+    ),
+    APPEND_ONLY_CASES,
+    ids=[case[0] for case in APPEND_ONLY_CASES],
+)
+def test_append_only_guard_holds_for_every_task12_append_operation(
+    name: str,
+    insert_new: Callable[[RecordingSession], object],
+    retry_identical: Callable[[RecordingSession], object],
+    retry_divergent: Callable[[RecordingSession], object],
+    persisted_row: Callable[[], object],
+    conflict_message: str,
+) -> None:
+    new_session = RecordingSession(scalar_results=(None,))
+    insert_new(new_session)
+
+    assert len(new_session.added) == 1, name
+    assert row_values(new_session.added[0]) == row_values(persisted_row()), name
+    assert new_session.deleted == [], name
+    assert_no_transaction_control(new_session)
+
+    persisted = persisted_row()
+    before = row_values(persisted)
+
+    retry_session = RecordingSession(scalar_results=(persisted,))
+    retry_identical(retry_session)
+
+    assert retry_session.added == [], name
+    assert retry_session.deleted == [], name
+    assert row_values(persisted) == before, name
+    assert_no_transaction_control(retry_session)
+
+    divergent_session = RecordingSession(scalar_results=(persisted,))
+    with pytest.raises(AppendOnlyConflictError) as captured:
+        retry_divergent(divergent_session)
+
+    assert str(captured.value) == conflict_message, name
+    assert divergent_session.added == [], name
+    assert divergent_session.deleted == [], name
+    assert row_values(persisted) == before, name
+    assert_no_transaction_control(divergent_session)
+
+
+def test_repository_public_surfaces_have_no_infrastructure_leakage() -> None:
+    adapters = (
+        (SqlCapabilityRepository, CapabilityRepository),
+        (SqlQualificationRepository, QualificationRepository),
+        (repositories.SqlReadinessRepository, ReadinessRepository),
+        (repositories.SqlReadyGateRepository, ReadyGateRepository),
+        (repositories.SqlOperationalAuditRepository, OperationalAuditRepository),
+    )
+    forbidden = (
+        "sqlalchemy",
+        "Session",
+        "Row",
+        "Connection",
+        "Engine",
+        "typing.Any",
+        "<class 'object'>",
+        "list[",
+        "dict[",
+    )
+    for adapter, port in adapters:
+        public = {name for name in vars(adapter) if not name.startswith("_")}
+        expected = {name for name in vars(port) if not name.startswith("_")}
+        assert public == expected, adapter.__name__
+        for name in sorted(public):
+            rendered = " ".join(
+                str(value)
+                for value in get_type_hints(getattr(adapter, name)).values()
+            )
+            assert all(token not in rendered for token in forbidden), (
+                adapter.__name__,
+                name,
+                rendered,
+            )

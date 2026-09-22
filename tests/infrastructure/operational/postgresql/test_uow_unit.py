@@ -17,6 +17,8 @@ migrates.
 
 from __future__ import annotations
 
+import ast
+import inspect
 from datetime import datetime, timezone
 from pathlib import Path
 from types import ModuleType
@@ -62,6 +64,39 @@ REPOSITORIES = (
     "readiness",
     "ready_gate",
     "audit",
+)
+
+FORBIDDEN_INFRASTRUCTURE_TOKENS = (
+    "create_all",
+    "drop_all",
+    "command.upgrade",
+    "create_engine",
+    "SecretResolver",
+    "WorkerRegistry",
+    "postgresql+psycopg://",
+    "psycopg.connect",
+    "datetime.now",
+    "utcnow",
+    "CURRENT_TIMESTAMP",
+)
+
+# Direct imports the two adapter modules must never declare: the driver, the
+# migration tool, secret resolution, the worker registry and the runtime
+# bootstrap are all wired outside this operational boundary.
+FORBIDDEN_IMPORT_PATHS = (
+    "psycopg",
+    "alembic",
+    "orchestrator.operational.ports.secrets",
+    "orchestrator.workers.registry",
+    "orchestrator.runtime.bootstrap",
+)
+
+REPOSITORY_TRANSACTION_TOKENS = (
+    "commit(",
+    "rollback(",
+    "close(",
+    "flush(",
+    "begin(",
 )
 
 FORBIDDEN_ERROR_TOKENS = (
@@ -158,6 +193,13 @@ def uow_module() -> ModuleType:
     from orchestrator.infrastructure.operational.postgresql import uow
 
     return uow
+
+
+def repositories_module() -> ModuleType:
+    """Resolve the adapter module for structural source guards."""
+    from orchestrator.infrastructure.operational.postgresql import repositories
+
+    return repositories
 
 
 def unit_of_work(factory: object) -> object:
@@ -355,6 +397,81 @@ def test_each_factory_invocation_uses_a_distinct_session() -> None:
     assert first is not second
     assert first.closes == 1
     assert second.closes == 1
+
+
+def test_operational_uow_is_the_only_transaction_owner_without_infrastructure_leakage(
+) -> None:
+    """Structural ownership check without relying on text search alone.
+
+    No operational repository adapter may declare commit/rollback/begin,
+    close or flush: transaction control is not part of any repository
+    surface. The successful commit, the explicit rollback, the rollback on
+    uncommitted exit, the rollback on exception and the single-rollback
+    guarantees are demonstrated separately by the Task 6 tests; this test
+    only inspects the five adapters and never drives the transaction.
+    """
+    session = RecordingSession()
+    with unit_of_work(session_factory(session)) as uow:
+        for name in REPOSITORIES:
+            adapter = getattr(uow, name)
+            forbidden = {"commit", "rollback", "begin", "close", "flush"}
+            declared = {name for name, _ in inspect.getmembers(adapter, callable)}
+            assert declared.isdisjoint(forbidden), (name, sorted(declared & forbidden))
+
+        # Inspecting the adapters never confirms or rolls back the session.
+        assert session.commits == 0
+        assert session.rollbacks == 0
+
+
+def test_repositories_and_uow_source_never_migrate_resolve_secrets_or_read_clocks(
+) -> None:
+    repositories_source = Path(
+        repositories_module().__file__,
+    ).read_text(encoding="utf-8")
+    uow_source = Path(uow_module().__file__).read_text(encoding="utf-8")
+    sources = {"repositories.py": repositories_source, "uow.py": uow_source}
+
+    for token in FORBIDDEN_INFRASTRUCTURE_TOKENS:
+        for name, source in sources.items():
+            assert token not in source, (name, token)
+
+    # Structured inspection: neither module declares a forbidden import
+    # (driver, migration tool, secret resolution, worker registry, runtime
+    # bootstrap) nor an implicit clock call, regardless of comments or
+    # documentation formatting.
+    for name, source in sources.items():
+        module = ast.parse(source, filename=name)
+        imported = [
+            import_path
+            for node in ast.walk(module)
+            if isinstance(node, ast.Import | ast.ImportFrom)
+            for import_path in (
+                [alias.name for alias in node.names]
+                + ([node.module] if isinstance(node, ast.ImportFrom) and node.module else [])
+            )
+        ]
+        leaked = sorted(
+            {
+                import_path
+                for import_path in imported
+                for forbidden in FORBIDDEN_IMPORT_PATHS
+                if import_path == forbidden
+                or import_path.startswith(f"{forbidden}.")
+            }
+        )
+        assert leaked == [], (name, leaked)
+        clock_calls = [
+            ast.unparse(call.func)
+            for call in ast.walk(module)
+            if isinstance(call, ast.Call)
+            and ast.unparse(call.func) in {"datetime.now", "datetime.utcnow"}
+        ]
+        assert clock_calls == [], (name, clock_calls)
+
+    # The repositories never control the transaction; only the unit of work
+    # is allowed to call commit/rollback/close on the shared session.
+    for token in REPOSITORY_TRANSACTION_TOKENS:
+        assert token not in repositories_source, token
 
 
 def test_append_and_mutable_update_share_one_transaction_without_auto_commit() -> None:
