@@ -570,21 +570,94 @@ Task 13 must not redefine zero-row `OptimisticConcurrencyError`, exact `revision
 
 **Files:**
 - Verify: the four Task 12 implementation/test files.
-- Verify unchanged: ports, mappers, models, database/schema, migrations, spec, and master plan.
+- Verify: the frozen approved Task 12 history and its prerequisite changes.
+- Verify unchanged after their approved commits: ports, mappers, models, database/schema, migrations, spec, and master plan.
 
 **Interfaces:**
 - Consumes: completed Task 12 commits.
 - Produces: fresh evidence and a clean checkpoint; no code changes.
 
-- [ ] **Step 1: Verify exact scope**
+- [ ] **Step 1: Verify the three closed provenance and scope gates**
+
+The former assumption that `git diff --name-only 806fc41..HEAD` contains only
+four paths is obsolete. Approved planning, contractual, schema, and Internal
+Task 1-2 work was committed after `806fc41`. Do not rewrite that history.
+
+### Gate A — approved historical provenance
+
+The range `806fc41..bb142c6` is the frozen approved pre-Internal-Task-3 Task 12
+history. Its ordered full-hash manifest is exactly:
+
+| Order | Commit | Classification |
+| --- | --- | --- |
+| 1 | `8e8a971752c593231c60a3a41ec65b3a4e250727 docs: plan task 12 postgresql repositories and uow` | PLAN/DOCUMENTATION |
+| 2 | `b359b6a07c4cbce775d10268beb26c17726e60ea docs: clarify task 12 and task 13 persistence boundary` | PLAN/DOCUMENTATION |
+| 3 | `93b95264edad019775483f9606a11c917ec0fe67 feat: add operational capability repository` | INTERNAL TASK 1 IMPLEMENTATION/CORRECTION |
+| 4 | `b6ef9b4658a6a8b5b0a66c061aa0a60f51c0a0e5 fix: pass qualification profile version into claims` | CONTRACT/ARCHITECTURAL PREREQUISITE |
+| 5 | `8113f1decb233a38e102d9884304153b25d6110e feat: persist qualification claims` | INTERNAL TASK 2 IMPLEMENTATION/CORRECTION |
+| 6 | `1cef1ca8a96a8a72dd016ba3e7cfcd47b9cab024 fix: serialize qualification claims by capability` | INTERNAL TASK 2 IMPLEMENTATION/CORRECTION |
+| 7 | `6da8f5b0e150accc0cbee08e19d17929c4a16b1f fix: pass operational profile into readiness claims` | CONTRACT/ARCHITECTURAL PREREQUISITE |
+| 8 | `bb142c64fdaae1312a650640c91e705a2e3ff5b4 feat: add readiness claim serialization key` | SCHEMA PREREQUISITE |
+
+Run and compare the complete ordered output to this manifest. No unknown,
+missing, reordered, or rewritten commit is allowed.
+
+```powershell
+git log --reverse --format="%H %s" 806fc41..bb142c6
+```
+
+### Gate B — strict implementation paths
+
+The frozen post-prerequisite implementation range is
+`bb142c6..4ba2f062b0446d684610138efa421394f0f72b9f`. Compare paths as a set;
+output ordering is irrelevant. The set must equal exactly:
+
+```text
+src/orchestrator/infrastructure/operational/postgresql/repositories.py
+src/orchestrator/infrastructure/operational/postgresql/uow.py
+tests/infrastructure/operational/postgresql/test_repositories_unit.py
+tests/infrastructure/operational/postgresql/test_uow_unit.py
+```
+
+```powershell
+git diff --name-only bb142c6..4ba2f062b0446d684610138efa421394f0f72b9f
+```
+
+No additional path is allowed and no expected path may be absent. Confirm the
+focused tests include revision-conditioned zero-row/success behavior and the
+append-only new/identical/divergent/no-mutation matrix for every method owned
+by Task 12.
+
+### Gate C — Task 8 documentation correction
+
+The range `4ba2f062b0446d684610138efa421394f0f72b9f..HEAD` must contain exactly
+one commit:
+
+```text
+docs: align task 12 final verification baselines
+```
+
+and exactly one changed path:
+
+```text
+docs/superpowers/plans/2026-09-20-orchestrator-v0.1-c-task-12-postgresql-repositories-uow.md
+```
+
+```powershell
+git log --reverse --format="%H %s" 4ba2f062b0446d684610138efa421394f0f72b9f..HEAD
+git diff --name-only 4ba2f062b0446d684610138efa421394f0f72b9f..HEAD
+```
+
+Task 8 may proceed only when Gates A, B, and C all pass. Neither gate replaces
+another. Stop on any unknown, missing, reordered, rewritten, additional, or
+absent entry.
+
+Finally confirm the checkpoint is clean:
 
 ```powershell
 git status --porcelain --untracked-files=all
 git diff --check
-git diff --name-only 806fc41..HEAD
 ```
-
-Expected implementation paths are exactly `repositories.py`, `uow.py`, `test_repositories_unit.py`, and `test_uow_unit.py`. Stop if a spec, plan, port, mapper, model, migration, configuration, Task 13 test, or unrelated file appears. Confirm the focused tests include both revision-conditioned zero-row/success behavior and the append-only new/identical/divergent/no-mutation matrix for every method owned by Task 12.
 
 - [ ] **Step 2: Run focused Task 12 tests**
 
@@ -620,3 +693,9 @@ Expected searches return no forbidden repository/UoW matches and no repository c
 - [ ] **Step 6: Review the Task 12/13 boundary and history**
 
 Confirm Task 12 owns and passes the complete deterministic revision, append-only, claim, and UoW contract. Confirm Task 13 is limited to two-writer contention, uniqueness races, concurrent identical/divergent retries, timing/interleavings, and real PostgreSQL concurrency. Confirm no Task 13 test files, renewal/reconciliation API, standalone evidence API, hidden report context, migration/schema creation, secrets, DSNs, audit-taxonomy changes, SQLite, merge, amend, push, or PR. Confirm `main` remains `031f93b` and V0.1-B remains `70ab5e4`. Stop after reporting; do not create a verification-only commit when the tree is clean.
+
+Task 8 is verification-only after the documentation correction commit. It
+must not modify production code, tests, schema or migrations, public ports,
+or history; create a verification commit; or start Task 13. The session-double
+and non-PostgreSQL suites do not prove real PostgreSQL concurrency. That proof
+remains exclusively in the Task 13 `postgres_integration` gate.
