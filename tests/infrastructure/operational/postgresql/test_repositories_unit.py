@@ -36,6 +36,8 @@ from orchestrator.infrastructure.operational.postgresql.mappers import (
     QualificationRunMapper,
     ReadinessCheckMapper,
     ReadinessEvaluationRecordMapper,
+    ReadyGateDecisionMapper,
+    ReadyTransitionRecordMapper,
 )
 from orchestrator.infrastructure.operational.postgresql.models import (
     CapabilityAssessmentRow,
@@ -45,6 +47,8 @@ from orchestrator.infrastructure.operational.postgresql.models import (
     ReadinessCheckRow,
     ReadinessClaimLockRow,
     ReadinessEvaluationRecordRow,
+    ReadyGateDecisionRow,
+    ReadyTransitionRecordRow,
 )
 from orchestrator.infrastructure.operational.postgresql.repositories import (
     SqlCapabilityRepository,
@@ -75,6 +79,14 @@ from orchestrator.operational.contracts.readiness import (
     ReadinessEvaluationStatus,
     ReadinessFailureCode,
 )
+from orchestrator.contracts.system import SystemState
+from orchestrator.operational.contracts.ready_gate import (
+    GateDenialCode,
+    ReadyGateDecision,
+    ReadyGateOutcome,
+    ReadyTransitionRecord,
+    ReadyTransitionStatus,
+)
 from orchestrator.operational.ports.persistence import (
     AppendOnlyConflictError,
     CapabilityKey,
@@ -84,6 +96,7 @@ from orchestrator.operational.ports.persistence import (
     OptimisticConcurrencyError,
     QualificationRepository,
     ReadinessRepository,
+    ReadyGateRepository,
 )
 
 
@@ -2473,4 +2486,317 @@ def test_readiness_complete_links_the_report_id_and_advances_one_revision(
     assert completed.completed_at is not None
     assert completed.revision == locked.revision + 1
     assert "update" in statement_kinds(session)
+
+
+## Ready Gate — Task 4
+
+DECISION_ID = UUID("00000000-0000-0000-0000-000000000931")
+TRANSITION_ID_A = UUID("00000000-0000-0000-0000-000000000932")
+TRANSITION_ID_B = UUID("00000000-0000-0000-0000-000000000933")
+
+
+def gate_decision() -> ReadyGateDecision:
+    """Build one GRANTED decision consuming the shared readiness report."""
+    return ReadyGateDecision(
+        decision_id=DECISION_ID,
+        report_id=REPORT_ID,
+        system_identity_id=SYSTEM_IDENTITY_ID,
+        worker_id=WORKER_ID,
+        outcome=ReadyGateOutcome.GRANTED,
+        decided_at=NOW,
+        policy_version=PROFILE_VERSION,
+        operational_profile_id=OPERATIONAL_PROFILE_ID,
+        operational_profile_version=OTHER_PROFILE_VERSION,
+        reason_codes=(),
+        evidence_reference=PROVIDER_A,
+        provenance=PROVENANCE,
+    )
+
+
+def transition_record(
+    *,
+    transition_id: UUID = TRANSITION_ID_A,
+    status: ReadyTransitionStatus = ReadyTransitionStatus.PENDING,
+    created_at: datetime = NOW,
+    revision: int = 1,
+) -> ReadyTransitionRecord:
+    """Build one versioned INITIALIZING -> READY transition contract."""
+    return ReadyTransitionRecord(
+        transition_id=transition_id,
+        decision_id=DECISION_ID,
+        report_id=REPORT_ID,
+        from_state=SystemState.INITIALIZING,
+        to_state=SystemState.READY,
+        status=status,
+        created_at=created_at,
+        updated_at=created_at,
+        failure_code=None,
+        revision=revision,
+        provenance=PROVENANCE,
+    )
+
+def test_ready_gate_add_decision_append_only_retry_matrix() -> None:
+    new_session = RecordingSession(scalar_results=(None,))
+    ready_gate_repository(new_session).add_decision(gate_decision())
+    assert [row.decision_id for row in new_session.added] == [DECISION_ID]
+
+    persisted = ReadyGateDecisionMapper.to_row(gate_decision())
+    identical_session = RecordingSession(scalar_results=(persisted,))
+    persisted_before = row_values(persisted)
+    ready_gate_repository(identical_session).add_decision(gate_decision())
+    assert identical_session.added == []
+    assert row_values(persisted) == persisted_before
+
+    divergent = gate_decision().model_copy(
+        update={
+            "outcome": ReadyGateOutcome.DENIED,
+            "reason_codes": (GateDenialCode.REPORT_EXPIRED,),
+        },
+    )
+    divergent_session = RecordingSession(scalar_results=(persisted,))
+    with pytest.raises(AppendOnlyConflictError) as captured:
+        ready_gate_repository(divergent_session).add_decision(divergent)
+
+    assert str(captured.value) == "ready gate decision content conflict"
+    assert divergent_session.added == []
+    assert row_values(persisted) == persisted_before
+    assert_no_transaction_control(divergent_session)
+
+
+def test_ready_gate_add_decision_uses_the_explicit_mapper_for_a_new_identity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mapped: list[object] = []
+    loaded: list[object] = []
+    patch_mapper(monkeypatch, ReadyGateDecisionMapper, "to_row", mapped)
+    patch_mapper(monkeypatch, ReadyGateDecisionMapper, "from_row", loaded)
+    session = RecordingSession(scalar_results=(None,))
+
+    ready_gate_repository(session).add_decision(gate_decision())
+
+    assert mapped == [gate_decision()]
+    assert loaded == []
+
+
+def test_ready_gate_add_decision_uses_the_explicit_mapper_for_an_existing_identity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    existing = ReadyGateDecisionMapper.to_row(gate_decision())
+    mapped: list[object] = []
+    loaded: list[object] = []
+    patch_mapper(monkeypatch, ReadyGateDecisionMapper, "to_row", mapped)
+    patch_mapper(monkeypatch, ReadyGateDecisionMapper, "from_row", loaded)
+    session = RecordingSession(scalar_results=(existing,))
+
+    ready_gate_repository(session).add_decision(gate_decision())
+
+    assert loaded == [existing]
+    assert mapped == []
+    assert session.added == []
+
+
+def test_ready_gate_get_decision_returns_the_domain_contract() -> None:
+    session = RecordingSession(
+        scalar_results=(ReadyGateDecisionMapper.to_row(gate_decision()),),
+    )
+    decision = ready_gate_repository(session).get_decision(DECISION_ID)
+    assert decision == gate_decision()
+    assert isinstance(decision, ReadyGateDecision)
+    assert not isinstance(decision, ReadyGateDecisionRow)
+    assert isinstance(decision.provenance, tuple)
+    assert statement_kinds(session) == ["select"]
+    assert_no_transaction_control(session)
+
+
+def test_ready_gate_get_decision_returns_none_when_absent() -> None:
+    session = RecordingSession(scalar_results=(None,))
+    assert ready_gate_repository(session).get_decision(DECISION_ID) is None
+    assert_no_transaction_control(session)
+
+
+def ready_gate_repository(session: RecordingSession) -> object:
+    """Build the ready gate adapter over a duck-typed session double."""
+    return repositories.SqlReadyGateRepository(session)  # type: ignore[attr-defined]
+
+
+def test_ready_gate_add_decision_inserts_a_new_identity_once() -> None:
+    session = RecordingSession(scalar_results=(None,))
+    ready_gate_repository(session).add_decision(gate_decision())
+
+    assert where_values(session.scalar_statements[0]) == {
+        "decision_id": DECISION_ID,
+    }
+    assert len(session.added) == 1
+    assert isinstance(session.added[0], ReadyGateDecisionRow)
+    assert row_values(session.added[0]) == row_values(
+        ReadyGateDecisionMapper.to_row(gate_decision()),
+    )
+    assert statement_kinds(session) == ["select"]
+    assert session.deleted == []
+    assert_no_transaction_control(session)
+
+def test_ready_gate_add_transition_persists_the_mapped_row_and_returns_the_contract() -> None:
+    record = transition_record()
+    session = RecordingSession()
+
+    added = ready_gate_repository(session).add_transition(record)
+
+    assert added == record
+    assert isinstance(added, ReadyTransitionRecord)
+    assert len(session.added) == 1
+    assert isinstance(session.added[0], ReadyTransitionRecordRow)
+    assert row_values(session.added[0]) == row_values(
+        ReadyTransitionRecordMapper.to_row(record),
+    )
+    assert statement_kinds(session) == []
+    assert session.deleted == []
+    assert_no_transaction_control(session)
+
+
+def test_ready_gate_get_transition_returns_the_domain_contract() -> None:
+    session = RecordingSession(
+        scalar_results=(ReadyTransitionRecordMapper.to_row(transition_record()),),
+    )
+    record = ready_gate_repository(session).get_transition(TRANSITION_ID_A)
+    assert record == transition_record()
+    assert isinstance(record, ReadyTransitionRecord)
+    assert not isinstance(record, ReadyTransitionRecordRow)
+    assert statement_kinds(session) == ["select"]
+    assert_no_transaction_control(session)
+
+
+def test_ready_gate_get_transition_returns_none_when_absent() -> None:
+    session = RecordingSession(scalar_results=(None,))
+    assert ready_gate_repository(session).get_transition(TRANSITION_ID_A) is None
+    assert_no_transaction_control(session)
+
+
+def test_ready_gate_require_raises_a_stable_missing_record_error() -> None:
+    session = RecordingSession(scalar_results=(None,))
+    with pytest.raises(OperationalPersistenceError) as captured:
+        ready_gate_repository(session).require(TRANSITION_ID_A)
+
+    assert not isinstance(captured.value, OptimisticConcurrencyError)
+    assert not isinstance(captured.value, AppendOnlyConflictError)
+    assert_error_is_sanitized(captured.value)
+
+def test_ready_gate_list_pending_scopes_only_the_pending_pair() -> None:
+    session = RecordingSession(scalars_results=())
+    ready_gate_repository(session).list_pending(SYSTEM_IDENTITY_ID, WORKER_ID)
+
+    assert where_values(session.scalars_statements[0]) == {
+        "system_identity_id": SYSTEM_IDENTITY_ID,
+        "worker_id": WORKER_ID,
+        "status": ReadyTransitionStatus.PENDING,
+    }
+    assert statement_kinds(session) == ["select"]
+    assert_no_transaction_control(session)
+
+
+def test_ready_gate_list_pending_orders_created_at_then_transition_id() -> None:
+    session = RecordingSession(scalars_results=())
+    ready_gate_repository(session).list_pending(SYSTEM_IDENTITY_ID, WORKER_ID)
+
+    statement = session.scalars_statements[0]
+    assert [clause.name for clause in statement._order_by_clauses] == [
+        "created_at",
+        "transition_id",
+    ]
+
+
+def test_ready_gate_list_pending_is_deterministically_ordered() -> None:
+    transition_a = transition_record(transition_id=TRANSITION_ID_A)
+    transition_b = transition_record(
+        transition_id=TRANSITION_ID_B,
+        created_at=NOW + timedelta(seconds=1),
+    )
+    row_b = ReadyTransitionRecordMapper.to_row(transition_b)
+    row_a = ReadyTransitionRecordMapper.to_row(transition_a)
+    session = RecordingSession(scalars_results=(row_b, row_a))
+
+    assert ready_gate_repository(session).list_pending(
+        SYSTEM_IDENTITY_ID,
+        WORKER_ID,
+    ) == (transition_a, transition_b)
+
+
+def test_ready_gate_list_pending_materializes_rows_before_returning_them() -> None:
+    row_a = ReadyTransitionRecordMapper.to_row(
+        transition_record(transition_id=TRANSITION_ID_A),
+    )
+    row_b = ReadyTransitionRecordMapper.to_row(
+        transition_record(transition_id=TRANSITION_ID_B),
+    )
+    session = RecordingSession(scalars_results=(row_a, row_b))
+
+    records = ready_gate_repository(session).list_pending(
+        SYSTEM_IDENTITY_ID,
+        WORKER_ID,
+    )
+
+    row_a.status = ReadyTransitionStatus.APPLIED
+    assert records[0].status is ReadyTransitionStatus.PENDING
+    assert isinstance(records[0].provenance, tuple)
+    assert [record.transition_id for record in records] == [
+        TRANSITION_ID_A,
+        TRANSITION_ID_B,
+    ]
+
+
+def test_ready_gate_list_pending_maps_every_row_through_the_explicit_mapper(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[object] = []
+    patch_mapper(monkeypatch, ReadyTransitionRecordMapper, "from_row", seen)
+    row_a = ReadyTransitionRecordMapper.to_row(
+        transition_record(transition_id=TRANSITION_ID_A),
+    )
+    row_b = ReadyTransitionRecordMapper.to_row(
+        transition_record(transition_id=TRANSITION_ID_B),
+    )
+    session = RecordingSession(scalars_results=(row_b, row_a))
+
+    ready_gate_repository(session).list_pending(SYSTEM_IDENTITY_ID, WORKER_ID)
+
+    assert seen == [row_b, row_a]
+
+def test_ready_gate_put_transition_conditions_a_single_update_on_the_expected_revision() -> None:
+    applied = transition_record(
+        transition_id=TRANSITION_ID_A,
+        status=ReadyTransitionStatus.APPLIED,
+        revision=3,
+    )
+    session = RecordingSession(rowcount=1)
+
+    updated = ready_gate_repository(session).put_transition(
+        applied,
+        expected_revision=3,
+    )
+
+    assert statement_kinds(session) == ["update"]
+    assert session.scalar_statements == []
+    statement = session.statements[0]
+    assert where_values(statement) == {
+        "transition_id": TRANSITION_ID_A,
+        "revision": 3,
+    }
+    assert update_values(statement)["revision"] == 4
+    assert updated.revision == 4
+    assert updated == applied.model_copy(update={"revision": 4})
+    assert len(session.statements) == 1
+    assert_no_transaction_control(session)
+
+
+def test_ready_gate_put_transition_zero_rows_raises_without_retry_or_overwrite() -> None:
+    session = RecordingSession(rowcount=0)
+
+    with pytest.raises(OptimisticConcurrencyError) as captured:
+        ready_gate_repository(session).put_transition(
+            transition_record(revision=3),
+            expected_revision=3,
+        )
+
+    assert_error_is_sanitized(captured.value)
+    assert len(session.statements) == 1
+    assert session.added == []
     assert_no_transaction_control(session)

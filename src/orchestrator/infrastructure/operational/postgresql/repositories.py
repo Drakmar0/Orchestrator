@@ -44,6 +44,8 @@ from orchestrator.infrastructure.operational.postgresql.mappers import (
     QualificationRunMapper,
     ReadinessCheckMapper,
     ReadinessEvaluationRecordMapper,
+    ReadyGateDecisionMapper,
+    ReadyTransitionRecordMapper,
 )
 from orchestrator.infrastructure.operational.postgresql.models import (
     CapabilityAssessmentRow,
@@ -54,6 +56,8 @@ from orchestrator.infrastructure.operational.postgresql.models import (
     ReadinessCheckRow,
     ReadinessClaimLockRow,
     ReadinessEvaluationRecordRow,
+    ReadyGateDecisionRow,
+    ReadyTransitionRecordRow,
 )
 from orchestrator.operational.contracts.capabilities import (
     CapabilityAssessment,
@@ -71,6 +75,11 @@ from orchestrator.operational.contracts.readiness import (
     ReadinessEvaluationFailureCode,
     ReadinessEvaluationRecord,
     ReadinessEvaluationStatus,
+)
+from orchestrator.operational.contracts.ready_gate import (
+    ReadyGateDecision,
+    ReadyTransitionRecord,
+    ReadyTransitionStatus,
 )
 from orchestrator.operational.ports.persistence import (
     AppendOnlyConflictError,
@@ -1014,3 +1023,244 @@ class SqlReadinessRepository:
             _readiness_report_exists(report_id),
         )
         return row is not None
+
+
+_READY_GATE_DECISION_READ_FAILED = "ready gate decision read failed"
+_READY_GATE_DECISION_MAPPING_FAILED = "ready gate decision mapping failed"
+_READY_GATE_DECISION_WRITE_FAILED = "ready gate decision write failed"
+_READY_GATE_DECISION_CONTENT_CONFLICT = "ready gate decision content conflict"
+_READY_GATE_TRANSITION_READ_FAILED = "ready gate transition read failed"
+_READY_GATE_TRANSITION_MAPPING_FAILED = "ready gate transition mapping failed"
+_READY_GATE_TRANSITION_WRITE_FAILED = "ready gate transition write failed"
+_READY_GATE_TRANSITION_NOT_FOUND = "ready gate transition record not found"
+_READY_GATE_TRANSITION_REVISION_CHANGED = "ready gate transition revision changed"
+
+
+def _ready_gate_decision_by_id(
+    decision_id: UUID,
+) -> Select[tuple[ReadyGateDecisionRow]]:
+    """Select one append-only READY gate decision by its identifier."""
+    return select(ReadyGateDecisionRow).where(
+        ReadyGateDecisionRow.decision_id == decision_id,
+    )
+
+
+def _ready_gate_transition_by_id(
+    transition_id: UUID,
+) -> Select[tuple[ReadyTransitionRecordRow]]:
+    """Select one versioned READY transition by its identifier."""
+    return select(ReadyTransitionRecordRow).where(
+        ReadyTransitionRecordRow.transition_id == transition_id,
+    )
+
+
+def _pending_ready_transitions(
+    system_identity_id: UUID,
+    worker_id: UUID,
+) -> Select[tuple[ReadyTransitionRecordRow]]:
+    """Select the pending transitions of one identity/worker pair.
+
+    Only transitions whose authoritative decision belongs to the pair and
+    whose status is still ``PENDING`` are returned, in deterministic
+    ``created_at ASC, transition_id ASC`` order.
+    """
+    return (
+        select(ReadyTransitionRecordRow)
+        .join(
+            ReadyGateDecisionRow,
+            ReadyGateDecisionRow.decision_id
+            == ReadyTransitionRecordRow.decision_id,
+        )
+        .where(
+            ReadyGateDecisionRow.system_identity_id == system_identity_id,
+            ReadyGateDecisionRow.worker_id == worker_id,
+            ReadyTransitionRecordRow.status == ReadyTransitionStatus.PENDING,
+        )
+        .order_by(
+            ReadyTransitionRecordRow.created_at,
+            ReadyTransitionRecordRow.transition_id,
+        )
+    )
+
+
+def _ready_gate_transition_order(
+    record: ReadyTransitionRecord,
+) -> tuple[datetime, UUID]:
+    """Deterministic read order: ``created_at`` then ``transition_id``."""
+    return (record.created_at, record.transition_id)
+
+
+def _ready_gate_transition_update(
+    record: ReadyTransitionRecord,
+    *,
+    expected_revision: int,
+) -> Update:
+    """One revision-conditioned update of the versioned transition row.
+
+    The update lands only while the stored revision still matches
+    ``expected_revision`` and advances the row exactly one step; no other
+    column of the identity is touched.
+    """
+    mapped_row = _map_to_row(
+        _READY_GATE_TRANSITION_MAPPING_FAILED,
+        ReadyTransitionRecordMapper.to_row,
+        record,
+    )
+    return (
+        update(ReadyTransitionRecordRow)
+        .where(
+            ReadyTransitionRecordRow.transition_id == record.transition_id,
+            ReadyTransitionRecordRow.revision == expected_revision,
+        )
+        .values(
+            status=mapped_row.status,
+            updated_at=mapped_row.updated_at,
+            failure_code=mapped_row.failure_code,
+            revision=record.revision,
+        )
+    )
+
+
+class SqlReadyGateRepository:
+    """PostgreSQL adapter for the committed ``ReadyGateRepository`` port.
+
+    Decisions are append-only historical evidence guarded by the canonical
+    three-case matrix; transitions are versioned rows advanced through one
+    revision-conditioned update. Everything happens inside the caller's
+    transaction: no commit, no rollback and no retries.
+    """
+
+    def __init__(self, session: Session) -> None:
+        self._session = session
+
+    def add_decision(self, decision: ReadyGateDecision) -> None:
+        row = _fetch_row(
+            _READY_GATE_DECISION_READ_FAILED,
+            self._session,
+            _ready_gate_decision_by_id(decision.decision_id),
+        )
+        if row is not None:
+            persisted = _map_from_row(
+                _READY_GATE_DECISION_MAPPING_FAILED,
+                ReadyGateDecisionMapper.from_row,
+                row,
+            )
+            if persisted != decision:
+                raise AppendOnlyConflictError(
+                    _READY_GATE_DECISION_CONTENT_CONFLICT,
+                )
+            return
+        _add_row(
+            _READY_GATE_DECISION_WRITE_FAILED,
+            self._session,
+            _map_to_row(
+                _READY_GATE_DECISION_MAPPING_FAILED,
+                ReadyGateDecisionMapper.to_row,
+                decision,
+            ),
+        )
+
+    def get_decision(self, decision_id: UUID) -> ReadyGateDecision | None:
+        row = _fetch_row(
+            _READY_GATE_DECISION_READ_FAILED,
+            self._session,
+            _ready_gate_decision_by_id(decision_id),
+        )
+        if row is None:
+            return None
+        return _map_from_row(
+            _READY_GATE_DECISION_MAPPING_FAILED,
+            ReadyGateDecisionMapper.from_row,
+            row,
+        )
+
+    def add_transition(
+        self,
+        record: ReadyTransitionRecord,
+    ) -> ReadyTransitionRecord:
+        _add_row(
+            _READY_GATE_TRANSITION_WRITE_FAILED,
+            self._session,
+            _map_to_row(
+                _READY_GATE_TRANSITION_MAPPING_FAILED,
+                ReadyTransitionRecordMapper.to_row,
+                record,
+            ),
+        )
+        return record
+
+    def get_transition(
+        self,
+        transition_id: UUID,
+    ) -> ReadyTransitionRecord | None:
+        row = _fetch_row(
+            _READY_GATE_TRANSITION_READ_FAILED,
+            self._session,
+            _ready_gate_transition_by_id(transition_id),
+        )
+        if row is None:
+            return None
+        return _map_from_row(
+            _READY_GATE_TRANSITION_MAPPING_FAILED,
+            ReadyTransitionRecordMapper.from_row,
+            row,
+        )
+
+    def require(self, transition_id: UUID) -> ReadyTransitionRecord:
+        row = _fetch_row(
+            _READY_GATE_TRANSITION_READ_FAILED,
+            self._session,
+            _ready_gate_transition_by_id(transition_id),
+        )
+        if row is None:
+            raise OperationalPersistenceError(
+                _READY_GATE_TRANSITION_NOT_FOUND,
+            ) from None
+        return _map_from_row(
+            _READY_GATE_TRANSITION_MAPPING_FAILED,
+            ReadyTransitionRecordMapper.from_row,
+            row,
+        )
+
+    def list_pending(
+        self,
+        system_identity_id: UUID,
+        worker_id: UUID,
+    ) -> tuple[ReadyTransitionRecord, ...]:
+        rows = _fetch_all_rows(
+            _READY_GATE_TRANSITION_READ_FAILED,
+            self._session,
+            _pending_ready_transitions(system_identity_id, worker_id),
+        )
+        records = tuple(
+            _map_from_row(
+                _READY_GATE_TRANSITION_MAPPING_FAILED,
+                ReadyTransitionRecordMapper.from_row,
+                row,
+            )
+            for row in rows
+        )
+        return tuple(sorted(records, key=_ready_gate_transition_order))
+
+    def put_transition(
+        self,
+        record: ReadyTransitionRecord,
+        *,
+        expected_revision: int,
+    ) -> ReadyTransitionRecord:
+        updated = record.model_copy(
+            update={"revision": expected_revision + 1},
+        )
+        affected = _execute_rowcount(
+            _READY_GATE_TRANSITION_WRITE_FAILED,
+            self._session,
+            _ready_gate_transition_update(
+                updated,
+                expected_revision=expected_revision,
+            ),
+        )
+        if affected != 1:
+            raise OptimisticConcurrencyError(
+                _READY_GATE_TRANSITION_REVISION_CHANGED,
+            ) from None
+        return updated
