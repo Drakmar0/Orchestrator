@@ -2349,7 +2349,7 @@ def postgres_dsn() -> str:
 @pytest.mark.postgres_integration
 def test_real_postgresql_migration_uow_concurrency_and_rollback(postgres_dsn) -> None:
     database = migrated_isolated_database(postgres_dsn)
-    assert database.current_revision() == ("0001_v01c_operational_core",)
+    assert database.current_revision() == ("0002_v01c_readiness_claim_locks",)
     assert_real_repository_contracts(database)
     assert_claim_contention_and_lease_recovery(database)
     assert_integrity_probe_leaves_no_sentinel(database)

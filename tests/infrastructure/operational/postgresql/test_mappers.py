@@ -500,6 +500,7 @@ VARIANT_CASES = [
 ]
 
 EXPECTED_ROW_TABLES = {
+    "readiness_claim_locks",
     "capability_records",
     "capability_assessments",
     "qualification_runs",

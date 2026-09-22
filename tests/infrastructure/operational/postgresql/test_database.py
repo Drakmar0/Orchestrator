@@ -19,7 +19,7 @@ REFERENCE = SecretReference(provider="environment", key="TEST_DB_PASSWORD")
 CONFIG = PostgreSQLConfig(
     target=TARGET,
     secret=REFERENCE,
-    required_revision="0001_v01c_operational_core",
+    required_revision="0002_v01c_readiness_claim_locks",
 )
 
 

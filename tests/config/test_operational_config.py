@@ -19,7 +19,7 @@ FORBIDDEN_ANNOTATIONS = {Any, object, dict, list, set}
 OPERATIONAL_MODELS = (OperationalConfig, PostgreSQLConfig)
 VALID_TARGET = "postgresql+psycopg://db.example/orchestrator"
 VALID_SECRET = SecretReference(provider="environment", key="TEST_DB_PASSWORD")
-VALID_REVISION = "0001_v01c_operational_core"
+VALID_REVISION = "0002_v01c_readiness_claim_locks"
 # Distinct test values: the opaque reference key may appear in serialized
 # configuration; the resolved secret value must never appear anywhere.
 RESOLVED_SECRET = "v0_1_c_test_secret_7F3A91"

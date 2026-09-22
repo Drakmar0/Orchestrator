@@ -164,6 +164,16 @@ class ProbeResultRow(Base):
     )
     evidence: Mapped[list] = mapped_column(JSON)
 
+
+class ReadinessClaimLockRow(Base):
+    """Infrastructure-only serialization key for a system/worker pair."""
+
+    __tablename__ = "readiness_claim_locks"
+
+    system_identity_id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    worker_id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+
+
 class ReadinessEvaluationRecordRow(Base):
     """Versioned readiness evaluation claim with its fixed 120-second lease."""
 

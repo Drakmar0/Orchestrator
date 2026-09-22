@@ -16,7 +16,7 @@ from orchestrator.infrastructure.operational.postgresql.schema import (
 )
 
 
-REQUIRED = "0001_v01c_operational_core"
+REQUIRED = "0002_v01c_readiness_claim_locks"
 
 
 class FakeScalarResult:
@@ -119,6 +119,7 @@ def test_reader_sanitizes_missing_table_driver_and_query_failures(stage: str) ->
     (
         ((), False),
         ((REQUIRED,), True),
+        (("0001_v01c_operational_core",), False),
         (("different",), False),
         ((REQUIRED, "extra"), False),
         (("a", "b"), False),

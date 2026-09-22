@@ -1,7 +1,8 @@
-"""Alembic schema metadata tests for the V0.1-C operational core (Task 10).
+"""Alembic schema metadata tests for the V0.1-C operational core.
 
-The initial revision and the Task 9 SQLAlchemy metadata must describe exactly
-the same ten operational tables. Every assertion runs on in-memory structures:
+The initial revision still describes its original ten tables; the forward
+readiness claim-lock revision adds one infrastructure table. Every assertion
+runs on in-memory structures:
 the migration is executed against a record-only ``op`` replacement, so no
 database connection is ever opened here.
 """
@@ -36,6 +37,9 @@ ALEMBIC_INI_PATH = ROOT / "alembic.ini"
 ENV_PATH = MIGRATIONS_DIR / "env.py"
 MAKO_PATH = MIGRATIONS_DIR / "script.py.mako"
 MIGRATION_PATH = MIGRATIONS_DIR / "versions" / "0001_v01c_operational_core.py"
+READINESS_LOCK_MIGRATION_PATH = (
+    MIGRATIONS_DIR / "versions" / "0002_v01c_readiness_claim_locks.py"
+)
 SRC_DIR = ROOT / "src" / "orchestrator"
 
 EXPECTED_OPERATIONAL_TABLES = {
@@ -51,7 +55,7 @@ EXPECTED_OPERATIONAL_TABLES = {
     "operational_audit_records",
 }
 
-# Creation order of the single revision: authority-list order; the only
+# Creation order of the initial revision: authority-list order; the only
 # foreign key (readiness_checks.report_id) points backwards in this order.
 AUTHORITY_TABLE_ORDER = (
     "capability_records",
@@ -326,10 +330,48 @@ def _enum_classes(table: Table) -> dict[str, object]:
     }
 
 
+def test_readiness_claim_lock_model_contains_only_composite_uuid_key() -> None:
+    table = Base.metadata.tables.get("readiness_claim_locks")
+    assert table is not None
+    assert tuple(table.columns.keys()) == ("system_identity_id", "worker_id")
+    assert _primary_key(table) == ("system_identity_id", "worker_id")
+    assert all(not column.nullable for column in table.columns)
+    assert all(
+        column.type.compile(dialect=_PG_DIALECT) == "UUID"
+        for column in table.columns
+    )
+    assert _foreign_keys(table) == set()
+    assert _checks(table) == set()
+
+
+def test_forward_readiness_lock_revision_creates_and_drops_only_the_key_table() -> None:
+    assert READINESS_LOCK_MIGRATION_PATH.exists()
+    spec = importlib.util.spec_from_file_location(
+        "v01c_readiness_claim_locks_revision", READINESS_LOCK_MIGRATION_PATH
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module.revision == "0002_v01c_readiness_claim_locks"
+    assert module.down_revision == "0001_v01c_operational_core"
+    upgrade = _record_ops(module, "upgrade")
+    downgrade = _record_ops(module, "downgrade")
+    assert _created_tables(upgrade) == ["readiness_claim_locks"]
+    assert _dropped_tables(downgrade) == ["readiness_claim_locks"]
+    assert len(upgrade) == len(downgrade) == 1
+    migrated = _rebuild_tables(upgrade)["readiness_claim_locks"]
+    model = Base.metadata.tables["readiness_claim_locks"]
+    assert _column_specs(migrated) == _column_specs(model)
+    assert _primary_key(migrated) == _primary_key(model)
+
+
 def test_all_authorized_alembic_files_exist() -> None:
     missing = [
         str(path.relative_to(ROOT))
-        for path in (ALEMBIC_INI_PATH, ENV_PATH, MAKO_PATH, MIGRATION_PATH)
+        for path in (
+            ALEMBIC_INI_PATH, ENV_PATH, MAKO_PATH,
+            MIGRATION_PATH, READINESS_LOCK_MIGRATION_PATH,
+        )
         if not path.exists()
     ]
     assert missing == [], f"required Alembic files are missing: {missing}"
@@ -339,17 +381,17 @@ def test_initial_revision_and_model_metadata_cover_same_tables() -> None:
     module = _require_capture().module
     assert module is not None
     assert module.revision == "0001_v01c_operational_core"
-    assert set(Base.metadata.tables) == EXPECTED_OPERATIONAL_TABLES
+    assert set(Base.metadata.tables) == EXPECTED_OPERATIONAL_TABLES | {
+        "readiness_claim_locks"
+    }
 
 
 def test_alembic_script_directory_head_is_the_exact_revision() -> None:
     config = Config()
     config.set_main_option("script_location", str(MIGRATIONS_DIR))
     script = ScriptDirectory.from_config(config)
-    assert len(list(script.walk_revisions())) == 1, (
-        "the build must carry exactly one Alembic revision"
-    )
-    assert script.get_current_head() == "0001_v01c_operational_core"
+    assert len(list(script.walk_revisions())) == 2
+    assert script.get_current_head() == "0002_v01c_readiness_claim_locks"
 
 
 def test_down_revision_is_none() -> None:
@@ -360,7 +402,10 @@ def test_down_revision_is_none() -> None:
 
 def test_migration_tables_and_columns_match_model_metadata() -> None:
     data = _require_capture()
-    assert set(data.tables) == set(Base.metadata.tables) == EXPECTED_OPERATIONAL_TABLES
+    assert set(data.tables) == EXPECTED_OPERATIONAL_TABLES
+    assert set(Base.metadata.tables) == EXPECTED_OPERATIONAL_TABLES | {
+        "readiness_claim_locks"
+    }
     for name in EXPECTED_OPERATIONAL_TABLES:
         assert _column_specs(data.tables[name]) == _column_specs(Base.metadata.tables[name]), (
             f"{name}: column names, order, nullability, or types diverge"
@@ -492,6 +537,7 @@ def test_no_runtime_schema_auto_creation_is_referenced() -> None:
         ENV_PATH,
         MAKO_PATH,
         MIGRATION_PATH,
+        READINESS_LOCK_MIGRATION_PATH,
         *sorted(SRC_DIR.rglob("*.py")),
     ]
     for path in scanned:
@@ -513,7 +559,10 @@ def test_startup_code_contains_no_alembic_upgrade_call() -> None:
 
 
 def test_alembic_files_carry_no_dsn_or_credentials() -> None:
-    for path in (ALEMBIC_INI_PATH, ENV_PATH, MAKO_PATH, MIGRATION_PATH):
+    for path in (
+        ALEMBIC_INI_PATH, ENV_PATH, MAKO_PATH,
+        MIGRATION_PATH, READINESS_LOCK_MIGRATION_PATH,
+    ):
         assert path.exists(), f"{path} must exist"
         text = path.read_text(encoding="utf-8")
         for pattern in _DSN_PATTERNS:
