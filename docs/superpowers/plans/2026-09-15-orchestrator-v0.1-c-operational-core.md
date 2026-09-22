@@ -1025,73 +1025,35 @@ git diff --cached --check
 git commit -m "feat: persist operational state transactionally"
 ```
 
-### Task 13: Optimistic Concurrency and Append-Only Semantics
+### Task 13: Persistence Concurrency Traceability Checkpoint
+
+**Status:** `CLOSED BY SUPERSESSION`
 
 **Files:**
-- Modify: `src/orchestrator/infrastructure/operational/postgresql/repositories.py`
-- Create: `tests/infrastructure/operational/postgresql/test_concurrency_unit.py`
-- Create: `tests/infrastructure/operational/postgresql/test_append_only_unit.py`
+- Modify: `docs/superpowers/plans/2026-09-15-orchestrator-v0.1-c-operational-core.md`
 
 **Interfaces:**
-- Consumes: current-state revisions and append-only IDs.
-- Produces: compare-and-swap updates, idempotent equal retries, and divergent-content rejection.
+- Consumes: completed Task 12 deterministic persistence contract and final verification.
+- Produces: explicit ownership traceability from Task 12 to the real-PostgreSQL concurrency gate in Task 31; no production code or tests.
 
-- [ ] **Step 1: Write affected-row and canonical-content RED tests**
+Task 12 already owns and verifies the deterministic repository semantics that the previous Task 13 text duplicated:
 
-```python
-def test_zero_updated_rows_raise_optimistic_concurrency() -> None:
-    repository = repository_with_rowcount(0)
-    with pytest.raises(OptimisticConcurrencyError):
-        repository.put(UPDATED_RECORD, expected_revision=3)
+- revision-conditioned current-state updates;
+- zero affected rows mapped to `OptimisticConcurrencyError`;
+- exact `expected_revision + 1` advancement without retry or last-write-wins behavior;
+- append-only insertion for histories, results, reports, explicitly report-associated checks, decisions, and audit records;
+- canonical identical retry as a no-op and divergent same-ID content as `AppendOnlyConflictError`, with the original row unchanged;
+- explicit readiness report/check association through `report_id`;
+- deterministic qualification and readiness claim/lock ordering;
+- immutable operational audit records with no update, replace, merge, or delete path;
+- unit-of-work ownership of transaction control; and
+- sanitized persistence failures without DSNs, SQL, credentials, driver details, or raw exception text.
 
+Task 13 is therefore a documentation-only supersession checkpoint. It does not modify repositories or the unit of work, create `test_concurrency_unit.py` or `test_append_only_unit.py`, reimplement compare-and-swap or append-only behavior, or execute the real PostgreSQL gate.
 
-def test_append_only_retry_requires_identical_canonical_content() -> None:
-    repository.add(ASSESSMENT)
-    repository.add(ASSESSMENT)
-    with pytest.raises(AppendOnlyConflictError):
-        repository.add(ASSESSMENT.model_copy(update={"resulting_status": CapabilityRecordStatus.DEGRADED}))
-```
+Task 31 owns verification of those semantics under real PostgreSQL transactions and adversarial interleavings. It verifies Task 12 behavior without redefining it. If that gate exposes an implementation defect, stop Task 31 and return the focused correction to the task that owns the affected behavior; do not silently repair production code inside Task 31.
 
-Cover capability records, qualification/readiness runs, transition rows, assessments, results, reports (including their evidence JSON), explicitly report-associated checks, decisions, and audit records. There is no standalone append-only evidence operation.
-
-- [ ] **Step 2: Run RED**
-
-```powershell
-.\.venv\Scripts\python.exe -m pytest tests\infrastructure\operational\postgresql\test_concurrency_unit.py tests\infrastructure\operational\postgresql\test_append_only_unit.py -v -p no:cacheprovider
-```
-
-Expected: current repositories overwrite or accept divergent retries.
-
-- [ ] **Step 3: Implement compare-and-swap and canonical retry checks**
-
-```python
-result = session.execute(
-    update(CapabilityRecordRow)
-    .where(CapabilityRecordRow.revision == expected_revision)
-    .values(**values, revision=expected_revision + 1)
-)
-if result.rowcount != 1:
-    raise OptimisticConcurrencyError("capability revision changed")
-```
-
-Use canonical serialized contract content for append-only equality. Never silently last-write-wins. Audit records have no update path at all: append-only equality and ID/content conflict rules apply, and no code path may update, replace, or delete an existing `OperationalAuditRecord`.
-
-- [ ] **Step 4: Run GREEN and repository regressions**
-
-```powershell
-.\.venv\Scripts\python.exe -m pytest tests\infrastructure\operational\postgresql -q -m "not postgres_integration" -p no:cacheprovider
-.\.venv\Scripts\python.exe -m pytest -q -m "not postgres_integration" -p no:cacheprovider
-git diff --check
-```
-
-- [ ] **Step 5: Commit**
-
-```powershell
-git add src/orchestrator/infrastructure/operational/postgresql/repositories.py tests/infrastructure/operational/postgresql/test_concurrency_unit.py tests/infrastructure/operational/postgresql/test_append_only_unit.py
-git diff --cached --check
-.\.venv\Scripts\python.exe -m pytest tests\infrastructure\operational\postgresql -q -m "not postgres_integration" -p no:cacheprovider
-git commit -m "feat: enforce operational persistence concurrency"
-```
+After this documentation checkpoint, Task 14 is the next implementation task.
 
 ### Task 14: Capability Registry State Transitions and Revocation
 
@@ -2357,13 +2319,25 @@ def test_real_postgresql_migration_uow_concurrency_and_rollback(postgres_dsn) ->
 
 The fixture creates an isolated schema/database namespace and cleans it without logging the DSN. RED must reflect missing or incorrect real adapter behavior, never SQLite success.
 
-The `postgres_integration` concurrency gate must also include these two named tests against real PostgreSQL transactions and two independent sessions (never SQLite):
+The `postgres_integration` concurrency gate must also include these named tests against real PostgreSQL transactions and two independent sessions (never SQLite):
 
 - `test_concurrent_claims_with_no_existing_run_create_exactly_one_active_run`: start with one `CapabilityRecord` and no active run; concurrently call `claim()` for the same `CapabilityKey` with distinct run IDs and overlapping live leases. One transaction creates and commits the run; the other waits on the parent `CapabilityRecordRow FOR UPDATE` lock, then observes the live run and receives `ClaimUnavailableError`. Exactly one active run persists.
 - `test_concurrent_claims_replacing_expired_run_create_exactly_one_new_active_run`: start with one `CapabilityRecord` and one expired run; concurrently claim with distinct new run IDs. The old run becomes `ABANDONED` exactly once; one new active run persists; the competing claim waits, observes it, and receives `ClaimUnavailableError`.
 - `test_concurrent_first_readiness_claims_create_exactly_one_active_evaluation`: start with no readiness evaluation for a `(system_identity_id, worker_id)` pair. Two independent PostgreSQL transactions claim concurrently with different evaluation IDs and overlapping live leases. Exactly one active evaluation persists; the competitor waits on the `readiness_claim_locks` row, observes the committed live evaluation, and receives `ClaimUnavailableError`.
 - `test_concurrent_readiness_claims_replace_expired_evaluation_exactly_once`: start with one expired evaluation for the same pair. Two concurrent replacements use distinct IDs; the old row becomes `ABANDONED` once, exactly one new active row persists, and the competitor receives `ClaimUnavailableError`.
 - `test_readiness_claims_for_different_keys_do_not_share_serialization_lock`: verify that distinct `(system_identity_id, worker_id)` keys can progress independently.
+
+The gate also verifies the deterministic semantics owned by Task 12 under real PostgreSQL transactions and adversarial interleavings:
+
+- two concurrent `CapabilityRepository.put()` calls using the same expected revision result in exactly one success and one `OptimisticConcurrencyError`, and the durable revision advances exactly once;
+- two concurrent `ReadyGateRepository.put_transition()` calls using the same expected revision result in exactly one success and one `OptimisticConcurrencyError`, and the durable revision advances exactly once;
+- append-only uniqueness races cover capability assessments, qualification results, qualification assessments, readiness reports, readiness checks associated through an explicit `report_id`, READY decisions, and operational audit records;
+- concurrent identical retries are idempotent: exactly one durable row remains and its canonical content is unchanged;
+- concurrent divergent retries for the same ID raise `AppendOnlyConflictError`; the original durable row remains unchanged and no update, replacement, merge, or delete occurs;
+- adversarial PostgreSQL interleavings and driver failures remain sanitized: public errors expose no DSN, SQL, credentials, driver details, or raw exception text; and
+- the existing qualification/readiness claim races, first-claim no-row cases, expired-claim replacements, and distinct key/pair isolation remain mandatory.
+
+Task 31 verifies these Task 12 guarantees; it does not redefine them. If real PostgreSQL exposes a defect, stop the gate and route a focused correction to the task that owns the affected implementation instead of silently fixing it in Task 31.
 
 Session doubles in Task 12 verify lock request and ordering only; they are not proof of PostgreSQL concurrency behavior.
 
