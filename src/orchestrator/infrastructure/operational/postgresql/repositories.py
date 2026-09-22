@@ -15,6 +15,14 @@ acquisition liveness only from the incoming ``started_at``, persists the
 expired claim while marking the superseded run ``ABANDONED``, and keeps
 ownership checks, append-only result/assessment retries, and completion inside
 the caller's transaction and row locks.
+
+The readiness adapter serializes claims by ``(system_identity_id,
+worker_id)``: ``claim`` first ensures the infrastructure-only
+``readiness_claim_locks`` coordination row (``INSERT ... ON CONFLICT DO
+NOTHING``), locks it with ``SELECT ... FOR UPDATE``, and only then inspects
+the active evaluation, deciding liveness from the incoming ``started_at``
+alone, replacing an expired claim with an ``ABANDONED`` evaluation, and
+persisting both operational profile values verbatim.
 """
 
 from __future__ import annotations
@@ -25,19 +33,27 @@ from typing import TypeVar
 from uuid import UUID
 
 from sqlalchemy import Select, Update, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 from orchestrator.infrastructure.operational.postgresql.mappers import (
     CapabilityAssessmentMapper,
     CapabilityRecordMapper,
+    OperationalReadinessReportMapper,
     ProbeResultMapper,
     QualificationRunMapper,
+    ReadinessCheckMapper,
+    ReadinessEvaluationRecordMapper,
 )
 from orchestrator.infrastructure.operational.postgresql.models import (
     CapabilityAssessmentRow,
     CapabilityRecordRow,
+    OperationalReadinessReportRow,
     ProbeResultRow,
     QualificationRunRow,
+    ReadinessCheckRow,
+    ReadinessClaimLockRow,
+    ReadinessEvaluationRecordRow,
 )
 from orchestrator.operational.contracts.capabilities import (
     CapabilityAssessment,
@@ -48,6 +64,13 @@ from orchestrator.operational.contracts.qualification import (
     ProbeResult,
     QualificationRun,
     QualificationRunStatus,
+)
+from orchestrator.operational.contracts.readiness import (
+    OperationalReadinessReport,
+    ReadinessCheck,
+    ReadinessEvaluationFailureCode,
+    ReadinessEvaluationRecord,
+    ReadinessEvaluationStatus,
 )
 from orchestrator.operational.ports.persistence import (
     AppendOnlyConflictError,
@@ -81,6 +104,20 @@ _PROBE_RESULT_READ_FAILED = "probe result read failed"
 _PROBE_RESULT_MAPPING_FAILED = "probe result mapping failed"
 _PROBE_RESULT_WRITE_FAILED = "probe result write failed"
 _PROBE_RESULT_CONTENT_CONFLICT = "probe result content conflict"
+_READINESS_CLAIM_UNAVAILABLE = "readiness claim unavailable"
+_READINESS_EVALUATION_READ_FAILED = "readiness evaluation read failed"
+_READINESS_EVALUATION_MAPPING_FAILED = "readiness evaluation mapping failed"
+_READINESS_EVALUATION_WRITE_FAILED = "readiness evaluation write failed"
+_READINESS_LOCK_WRITE_FAILED = "readiness claim lock write failed"
+_READINESS_REPORT_READ_FAILED = "readiness report read failed"
+_READINESS_REPORT_MAPPING_FAILED = "readiness report mapping failed"
+_READINESS_REPORT_WRITE_FAILED = "readiness report write failed"
+_READINESS_REPORT_CONTENT_CONFLICT = "readiness report content conflict"
+_READINESS_CHECK_READ_FAILED = "readiness check read failed"
+_READINESS_CHECK_MAPPING_FAILED = "readiness check mapping failed"
+_READINESS_CHECK_WRITE_FAILED = "readiness check write failed"
+_READINESS_CHECK_CONTENT_CONFLICT = "readiness check content conflict"
+_READINESS_EVALUATION_REVISION_CHANGED = "readiness evaluation revision changed"
 
 _ACTIVE_QUALIFICATION_STATUSES = (
     QualificationRunStatus.CLAIMED,
@@ -607,3 +644,373 @@ class SqlQualificationRepository:
                 result,
             ),
         )
+
+_ACTIVE_READINESS_STATUSES = frozenset(
+    {
+        ReadinessEvaluationStatus.CLAIMED,
+        ReadinessEvaluationStatus.RUNNING,
+    }
+)
+
+
+def _readiness_claim_lock_insert(
+    system_identity_id: UUID,
+    worker_id: UUID,
+) -> object:
+    """Ensure the pair coordination row, tolerating an existing one."""
+    return pg_insert(ReadinessClaimLockRow).values(
+        system_identity_id=system_identity_id,
+        worker_id=worker_id,
+    ).on_conflict_do_nothing()
+
+
+def _readiness_lock_by_pair(
+    system_identity_id: UUID,
+    worker_id: UUID,
+) -> Select[tuple[ReadinessClaimLockRow]]:
+    """Select the pair coordination row to lock it for this transaction."""
+    return select(ReadinessClaimLockRow).where(
+        ReadinessClaimLockRow.system_identity_id == system_identity_id,
+        ReadinessClaimLockRow.worker_id == worker_id,
+    )
+
+
+def _active_readiness_evaluation_for_pair(
+    system_identity_id: UUID,
+    worker_id: UUID,
+) -> Select[tuple[ReadinessEvaluationRecordRow]]:
+    """Select the live-claim candidate of one system/worker pair."""
+    return select(ReadinessEvaluationRecordRow).where(
+        ReadinessEvaluationRecordRow.system_identity_id == system_identity_id,
+        ReadinessEvaluationRecordRow.worker_id == worker_id,
+        ReadinessEvaluationRecordRow.status.in_(_ACTIVE_READINESS_STATUSES),
+    )
+
+
+def _readiness_evaluation_by_id(
+    evaluation_id: UUID,
+) -> Select[tuple[ReadinessEvaluationRecordRow]]:
+    """Select the exact evaluation of one readiness attempt."""
+    return select(ReadinessEvaluationRecordRow).where(
+        ReadinessEvaluationRecordRow.readiness_run_id == evaluation_id,
+    )
+
+
+def _mark_readiness_abandoned(
+    row: ReadinessEvaluationRecordRow,
+    *,
+    completed_at: datetime,
+) -> None:
+    """Mark the superseded claim of the already locked row as abandoned."""
+    row.status = ReadinessEvaluationStatus.ABANDONED
+    row.completed_at = completed_at
+    row.failure_code = ReadinessEvaluationFailureCode.LEASE_EXPIRED
+    row.revision = row.revision + 1
+
+
+def _row_values(row: object) -> dict[str, object]:
+    """The exact column values of one persisted ORM row instance."""
+    return {
+        column.name: getattr(row, column.name)
+        for column in row.__table__.columns  # type: ignore[attr-defined]
+    }
+
+
+def _fetch_all_rows(
+    message: str,
+    session: Session,
+    statement: Select,
+) -> tuple[object, ...]:
+    """Materialize every matched row, sanitizing read failures."""
+    try:
+        return tuple(session.scalars(statement).all())
+    except OperationalPersistenceError:
+        raise
+    except Exception:
+        raise OperationalPersistenceError(message) from None
+
+
+def _readiness_report_by_id(
+    report_id: UUID,
+) -> Select[tuple[OperationalReadinessReportRow]]:
+    """Select one append-only readiness report by its identifier."""
+    return select(OperationalReadinessReportRow).where(
+        OperationalReadinessReportRow.report_id == report_id,
+    )
+
+
+def _readiness_report_exists(
+    report_id: UUID,
+) -> Select[tuple[UUID]]:
+    """Select only the identity of one readiness report, if present."""
+    return select(OperationalReadinessReportRow.report_id).where(
+        OperationalReadinessReportRow.report_id == report_id,
+    )
+
+
+def _readiness_checks_for_report(
+    report_id: UUID,
+) -> Select[tuple[ReadinessCheckRow]]:
+    """Select every check of one report in canonical ``check_id`` order."""
+    return (
+        select(ReadinessCheckRow)
+        .where(ReadinessCheckRow.report_id == report_id)
+        .order_by(ReadinessCheckRow.check_id.asc())
+    )
+
+
+def _readiness_check_by_identity(
+    report_id: UUID,
+    check_id: str,
+) -> Select[tuple[ReadinessCheckRow]]:
+    """Select one append-only check of its explicit parent report."""
+    return select(ReadinessCheckRow).where(
+        ReadinessCheckRow.report_id == report_id,
+        ReadinessCheckRow.check_id == check_id,
+    )
+
+
+def _readiness_completion_update(
+    completed: ReadinessEvaluationRecord,
+    *,
+    observed_revision: int,
+) -> Update:
+    """One revision-conditioned terminal update of the already locked claim.
+
+    Only the terminal state, its report association and the single revision
+    step are written: the identity, profile and lease of the locked claim
+    stay exactly as they were acquired.
+    """
+    mapped_row = _map_to_row(
+        _READINESS_EVALUATION_MAPPING_FAILED,
+        ReadinessEvaluationRecordMapper.to_row,
+        completed,
+    )
+    return (
+        update(ReadinessEvaluationRecordRow)
+        .where(
+            ReadinessEvaluationRecordRow.readiness_run_id
+            == completed.readiness_run_id,
+            ReadinessEvaluationRecordRow.revision == observed_revision,
+        )
+        .values(
+            status=mapped_row.status,
+            completed_at=mapped_row.completed_at,
+            report_id=mapped_row.report_id,
+            revision=completed.revision,
+        )
+    )
+
+
+class SqlReadinessRepository:
+    """PostgreSQL adapter for the committed ``ReadinessRepository`` port.
+
+    Claim acquisition first ensures the ``(system_identity_id, worker_id)``
+    coordination row in ``readiness_claim_locks`` (``INSERT ... ON CONFLICT
+    DO NOTHING``), locks that row with ``SELECT ... FOR UPDATE``, and only
+    then inspects the active evaluation, deciding liveness from the incoming
+    ``started_at`` alone — replacing an expired claim with an ``ABANDONED``
+    evaluation — and persisting both operational profile values verbatim
+    without ever reading a clock. Ownership verification locks the exact
+    evaluation and rejects missing, replaced, terminal or expired claims
+    without renewal. The read, report and completion operations belong to
+    the remaining Task 12 part and are intentionally absent here.
+    """
+
+    def __init__(self, session: Session) -> None:
+        self._session = session
+
+    def claim(
+        self,
+        system_identity_id: UUID,
+        worker_id: UUID,
+        evaluation_id: UUID,
+        operational_profile_id: str,
+        operational_profile_version: str,
+        started_at: datetime,
+        lease_expires_at: datetime,
+    ) -> ReadinessEvaluationRecord:
+        _execute_rowcount(
+            _READINESS_LOCK_WRITE_FAILED,
+            self._session,
+            _readiness_claim_lock_insert(system_identity_id, worker_id),
+        )
+        lock = _fetch_row(
+            _READINESS_LOCK_WRITE_FAILED,
+            self._session,
+            _readiness_lock_by_pair(system_identity_id, worker_id).with_for_update(),
+        )
+        if lock is None:
+            raise OperationalPersistenceError(_READINESS_LOCK_WRITE_FAILED)
+        existing = _fetch_row(
+            _READINESS_EVALUATION_READ_FAILED,
+            self._session,
+            _active_readiness_evaluation_for_pair(
+                system_identity_id,
+                worker_id,
+            ).with_for_update(),
+        )
+        if existing is not None and existing.lease_expires_at > started_at:
+            raise ClaimUnavailableError(_READINESS_CLAIM_UNAVAILABLE)
+        if existing is not None:
+            _mark_readiness_abandoned(existing, completed_at=started_at)
+        claimed = ReadinessEvaluationRecord(
+            readiness_run_id=evaluation_id,
+            system_identity_id=system_identity_id,
+            worker_id=worker_id,
+            operational_profile_id=operational_profile_id,
+            operational_profile_version=operational_profile_version,
+            status=ReadinessEvaluationStatus.CLAIMED,
+            started_at=started_at,
+            completed_at=None,
+            lease_expires_at=lease_expires_at,
+            report_id=None,
+            failure_code=None,
+            revision=1,
+        )
+        _add_row(
+            _READINESS_EVALUATION_WRITE_FAILED,
+            self._session,
+            _map_to_row(
+                _READINESS_EVALUATION_MAPPING_FAILED,
+                ReadinessEvaluationRecordMapper.to_row,
+                claimed,
+            ),
+        )
+        return claimed
+
+    def require_owned_live_claim_for_update(
+        self,
+        evaluation_id: UUID,
+        now: datetime,
+    ) -> ReadinessEvaluationRecord:
+        row = _fetch_row(
+            _READINESS_EVALUATION_READ_FAILED,
+            self._session,
+            _readiness_evaluation_by_id(evaluation_id).with_for_update(),
+        )
+        if row is None:
+            raise ClaimUnavailableError(_READINESS_CLAIM_UNAVAILABLE)
+        evaluation = _map_from_row(
+            _READINESS_EVALUATION_MAPPING_FAILED,
+            ReadinessEvaluationRecordMapper.from_row,
+            row,
+        )
+        if (
+            evaluation.status not in _ACTIVE_READINESS_STATUSES
+            or now >= evaluation.lease_expires_at
+        ):
+            raise ClaimUnavailableError(_READINESS_CLAIM_UNAVAILABLE)
+        return evaluation
+
+    def add_report(self, report: OperationalReadinessReport) -> None:
+        row = _fetch_row(
+            _READINESS_REPORT_READ_FAILED,
+            self._session,
+            _readiness_report_by_id(report.report_id),
+        )
+        if row is not None:
+            persisted = _map_to_row(
+                _READINESS_REPORT_MAPPING_FAILED,
+                OperationalReadinessReportMapper.to_row,
+                report,
+            )[0]
+            if _row_values(row) != _row_values(persisted):
+                raise AppendOnlyConflictError(_READINESS_REPORT_CONTENT_CONFLICT)
+            return
+        mapped = _map_to_row(
+            _READINESS_REPORT_MAPPING_FAILED,
+            OperationalReadinessReportMapper.to_row,
+            report,
+        )
+        _add_row(_READINESS_REPORT_WRITE_FAILED, self._session, mapped[0])
+
+    def add_checks(
+        self,
+        report_id: UUID,
+        checks: tuple[ReadinessCheck, ...],
+    ) -> None:
+        for check in checks:
+            self._append_check(report_id, check)
+
+    def _append_check(self, report_id: UUID, check: ReadinessCheck) -> None:
+        row = _fetch_row(
+            _READINESS_CHECK_READ_FAILED,
+            self._session,
+            _readiness_check_by_identity(report_id, check.check_id),
+        )
+        if row is not None:
+            persisted = _map_from_row(
+                _READINESS_CHECK_MAPPING_FAILED,
+                ReadinessCheckMapper.from_row,
+                row,
+            )
+            if persisted != check:
+                raise AppendOnlyConflictError(_READINESS_CHECK_CONTENT_CONFLICT)
+            return
+        _add_row(
+            _READINESS_CHECK_WRITE_FAILED,
+            self._session,
+            _map_to_row(
+                _READINESS_CHECK_MAPPING_FAILED,
+                lambda contract: ReadinessCheckMapper.to_row(
+                    contract,
+                    report_id=report_id,
+                ),
+                check,
+            ),
+        )
+
+    def complete(
+        self,
+        evaluation: ReadinessEvaluationRecord,
+        report: OperationalReadinessReport,
+    ) -> ReadinessEvaluationRecord:
+        completed = evaluation.model_copy(
+            update={
+                "status": ReadinessEvaluationStatus.COMPLETED,
+                "completed_at": report.evaluation_completed_at,
+                "report_id": report.report_id,
+                "revision": evaluation.revision + 1,
+            },
+        )
+        affected = _execute_rowcount(
+            _READINESS_EVALUATION_WRITE_FAILED,
+            self._session,
+            _readiness_completion_update(
+                completed,
+                observed_revision=evaluation.revision,
+            ),
+        )
+        if affected != 1:
+            raise OptimisticConcurrencyError(
+                _READINESS_EVALUATION_REVISION_CHANGED,
+            )
+        return completed
+
+    def get(self, report_id: UUID) -> OperationalReadinessReport | None:
+        row = _fetch_row(
+            _READINESS_REPORT_READ_FAILED,
+            self._session,
+            _readiness_report_by_id(report_id),
+        )
+        if row is None:
+            return None
+        checks = _fetch_all_rows(
+            _READINESS_REPORT_READ_FAILED,
+            self._session,
+            _readiness_checks_for_report(report_id),
+        )
+        return _map_from_row(
+            _READINESS_REPORT_MAPPING_FAILED,
+            OperationalReadinessReportMapper.from_row,
+            (row, checks),
+        )
+
+    def exists(self, report_id: UUID) -> bool:
+        row = _fetch_row(
+            _READINESS_REPORT_READ_FAILED,
+            self._session,
+            _readiness_report_exists(report_id),
+        )
+        return row is not None

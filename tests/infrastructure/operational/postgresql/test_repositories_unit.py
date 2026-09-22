@@ -4,7 +4,9 @@ Task 1 scope: the shared sanitized adapter helpers and
 ``SqlCapabilityRepository`` for ``get``, ``require``, ``require_for_update``,
 ``list_current``, ``add``, ``put`` and ``add_assessment``. Task 2 scope: the
 ``SqlQualificationRepository`` claim, ownership, append-only result and
-assessment, and completion contract. Doubles verify mapper selection,
+assessment, and completion contract. Task 3 scope: the ``SqlReadinessRepository``
+claim, ownership, explicit report/check associations, completion, and
+deterministic report reads contract. Doubles verify mapper selection,
 predicates, canonical ordering, requested row locks, claim lease boundaries,
 deterministic affected-row handling, exact revision progression, canonical
 append-only equivalence/divergence, sanitization and transaction ownership;
@@ -21,6 +23,7 @@ from uuid import UUID
 
 import pytest
 from pydantic import ValidationError
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
 from orchestrator.contracts.security import ProvenanceEntry
@@ -28,13 +31,20 @@ from orchestrator.infrastructure.operational.postgresql import repositories
 from orchestrator.infrastructure.operational.postgresql.mappers import (
     CapabilityAssessmentMapper,
     CapabilityRecordMapper,
+    OperationalReadinessReportMapper,
     ProbeResultMapper,
     QualificationRunMapper,
+    ReadinessCheckMapper,
+    ReadinessEvaluationRecordMapper,
 )
 from orchestrator.infrastructure.operational.postgresql.models import (
     CapabilityAssessmentRow,
     CapabilityRecordRow,
+    OperationalReadinessReportRow,
     QualificationRunRow,
+    ReadinessCheckRow,
+    ReadinessClaimLockRow,
+    ReadinessEvaluationRecordRow,
 )
 from orchestrator.infrastructure.operational.postgresql.repositories import (
     SqlCapabilityRepository,
@@ -46,13 +56,24 @@ from orchestrator.operational.contracts.capabilities import (
     CapabilityRecord,
     CapabilityRecordStatus,
 )
-from orchestrator.operational.contracts.common import EvidenceEntry
+from orchestrator.operational.contracts.common import EvidenceEntry, RequirementLevel
 from orchestrator.operational.contracts.qualification import (
     ProbeFailureCode,
     ProbeOutcome,
     ProbeResult,
     QualificationRun,
     QualificationRunStatus,
+)
+from orchestrator.operational.contracts.readiness import (
+    FIXED_READINESS_CHECK_IDS,
+    OperationalReadinessReport,
+    OperationalReadinessStatus,
+    ReadinessCheck,
+    ReadinessCheckStatus,
+    ReadinessEvaluationFailureCode,
+    ReadinessEvaluationRecord,
+    ReadinessEvaluationStatus,
+    ReadinessFailureCode,
 )
 from orchestrator.operational.ports.persistence import (
     AppendOnlyConflictError,
@@ -62,6 +83,7 @@ from orchestrator.operational.ports.persistence import (
     OperationalPersistenceError,
     OptimisticConcurrencyError,
     QualificationRepository,
+    ReadinessRepository,
 )
 
 
@@ -243,6 +265,7 @@ class RecordingSession:
         self.scalar_statements: list[object] = []
         self.scalars_statements: list[object] = []
         self.added: list[object] = []
+        self.inserted: list[object] = []
         self.deleted: list[object] = []
         self.commits = 0
         self.rollbacks = 0
@@ -264,6 +287,8 @@ class RecordingSession:
         return FakeScalarResult(self.scalars_results)
 
     def execute(self, statement: object) -> FakeResult:
+        if getattr(statement, "is_insert", False):
+            self.inserted.append(statement)
         self._record("execute", statement)
         return FakeResult(self.rowcount)
 
@@ -337,9 +362,9 @@ def patch_mapper(
     """Record explicit mapper calls without replacing mapper behavior."""
     original = getattr(mapper, name)
 
-    def spy(*args: object) -> object:
+    def spy(*args: object, **kwargs: object) -> object:
         seen.append(args[0])
-        return original(*args)
+        return original(*args, **kwargs)
 
     monkeypatch.setattr(mapper, name, staticmethod(spy))
 
@@ -2010,3 +2035,442 @@ def test_qualification_typed_persistence_errors_are_preserved() -> None:
         )
 
     assert captured.value is failure
+
+
+SYSTEM_IDENTITY_ID = UUID("00000000-0000-0000-0000-000000000921")
+EVALUATION_ID = UUID("00000000-0000-0000-0000-000000000922")
+OTHER_EVALUATION_ID = UUID("00000000-0000-0000-0000-000000000923")
+REPORT_ID = UUID("00000000-0000-0000-0000-000000000924")
+OPERATIONAL_PROFILE_ID = "orchestrator.local"
+READYNESS_CLAIM_UNAVAILABLE_MESSAGE = "readiness claim unavailable"
+READYNESS_CLAIM_LOCK_PAIR = (SYSTEM_IDENTITY_ID, WORKER_ID)
+
+
+def readiness_check(
+    check_id: str = "identity",
+    *,
+    status: ReadinessCheckStatus = ReadinessCheckStatus.PASS,
+    failure_code: ReadinessFailureCode | None = None,
+) -> ReadinessCheck:
+    return ReadinessCheck(
+        check_id=check_id,
+        status=status,
+        requirement=RequirementLevel.REQUIRED,
+        evaluated_at=NOW,
+        failure_code=(
+            failure_code
+            if failure_code is not None
+            else (
+                None
+                if status is ReadinessCheckStatus.PASS
+                else ReadinessFailureCode.CHECK_EXECUTION_FAILED
+            )
+        ),
+        evidence=(EVIDENCE_Z, EVIDENCE_A),
+    )
+
+
+def readiness_evaluation(
+    *,
+    evaluation_id: UUID = EVALUATION_ID,
+    status: ReadinessEvaluationStatus = ReadinessEvaluationStatus.CLAIMED,
+    started_at: datetime = STARTED_AT,
+    lease_expires_at: datetime = LEASE_EXPIRES_AT,
+    profile_id: str = OPERATIONAL_PROFILE_ID,
+    profile_version: str = OTHER_PROFILE_VERSION,
+    report_id: UUID | None = None,
+    revision: int = 1,
+) -> ReadinessEvaluationRecord:
+    completed = status is ReadinessEvaluationStatus.COMPLETED
+    abandoned = status is ReadinessEvaluationStatus.ABANDONED
+    return ReadinessEvaluationRecord(
+        readiness_run_id=evaluation_id,
+        system_identity_id=SYSTEM_IDENTITY_ID,
+        worker_id=WORKER_ID,
+        operational_profile_id=profile_id,
+        operational_profile_version=profile_version,
+        status=status,
+        started_at=started_at,
+        completed_at=NOW if completed or abandoned else None,
+        lease_expires_at=lease_expires_at,
+        report_id=REPORT_ID if completed else report_id,
+        failure_code=(
+            ReadinessEvaluationFailureCode.LEASE_EXPIRED if abandoned else None
+        ),
+        revision=revision,
+    )
+
+
+def readiness_report() -> OperationalReadinessReport:
+    return OperationalReadinessReport(
+        report_id=REPORT_ID,
+        system_identity_id=SYSTEM_IDENTITY_ID,
+        worker_id=WORKER_ID,
+        evaluation_started_at=STARTED_AT,
+        evaluation_completed_at=NOW + timedelta(seconds=5),
+        policy_version=PROFILE_VERSION,
+        operational_profile_id=OPERATIONAL_PROFILE_ID,
+        operational_profile_version=OTHER_PROFILE_VERSION,
+        overall_status=OperationalReadinessStatus.READY_ELIGIBLE,
+        valid_until=NOW + timedelta(seconds=60),
+        checks=tuple(
+            readiness_check(check_id)
+            for check_id in FIXED_READINESS_CHECK_IDS
+        ),
+        blockers=(),
+        warnings=(),
+        evidence=(EVIDENCE_Z, EVIDENCE_A),
+    )
+
+
+REPORT = readiness_report()
+EVALUATION = readiness_evaluation()
+
+
+def readiness_repository(session: RecordingSession) -> object:
+    """Build the readiness adapter over a duck-typed session double."""
+    return repositories.SqlReadinessRepository(session)  # type: ignore[attr-defined]
+
+
+def readiness_claim(
+    repository: object,
+    *,
+    evaluation_id: UUID = EVALUATION_ID,
+    profile_version: str = OTHER_PROFILE_VERSION,
+) -> ReadinessEvaluationRecord:
+    """Claim through the committed signature without any hidden clock input."""
+    return repository.claim(  # type: ignore[attr-defined]
+        SYSTEM_IDENTITY_ID,
+        WORKER_ID,
+        evaluation_id,
+        OPERATIONAL_PROFILE_ID,
+        profile_version,
+        STARTED_AT,
+        LEASE_EXPIRES_AT,
+    )
+
+
+
+
+def test_readiness_claim_locks_the_pair_before_searching_for_the_evaluation(
+) -> None:
+    """The pair is serialized by an ensured readiness_claim_locks row first.
+
+    The first operation is the PostgreSQL ``INSERT`` of the coordination row
+    with ``ON CONFLICT DO NOTHING``; the repository then locks that row with
+    ``SELECT ... FOR UPDATE`` by ``(system_identity_id, worker_id)`` and only
+    afterwards may inspect the active evaluation.
+    """
+    existing_lock = ReadinessClaimLockRow(
+        system_identity_id=SYSTEM_IDENTITY_ID,
+        worker_id=WORKER_ID,
+    )
+    session = RecordingSession(scalar_results=(existing_lock, None))
+
+    claimed = readiness_claim(readiness_repository(session))
+
+    assert claimed.readiness_run_id == EVALUATION_ID
+    assert len(session.inserted) == 1
+    insert = session.inserted[0]
+    assert insert.table.name == "readiness_claim_locks"
+    compiled = insert.compile(dialect=postgresql.dialect())
+    assert "ON CONFLICT DO NOTHING" in str(compiled)
+    assert compiled.params == {
+        "system_identity_id": SYSTEM_IDENTITY_ID,
+        "worker_id": WORKER_ID,
+    }
+    assert len(session.scalar_statements) == 2
+    lock, active = session.scalar_statements
+    assert lock.column_descriptions[0]["entity"] is ReadinessClaimLockRow
+    assert lock._for_update_arg is not None
+    assert where_values(lock) == {
+        "system_identity_id": SYSTEM_IDENTITY_ID,
+        "worker_id": WORKER_ID,
+    }
+    assert active.column_descriptions[0]["entity"] is ReadinessEvaluationRecordRow
+    assert active._for_update_arg is not None
+    assert session.statements == [insert, lock, active]
+    added_rows = [
+        row
+        for row in session.added
+        if not isinstance(row, ReadinessEvaluationRecordRow)
+    ]
+    assert added_rows == []
+    assert_no_transaction_control(session)
+
+
+def test_readiness_claim_uses_incoming_started_at_at_both_lease_boundaries(
+) -> None:
+    """A lease strictly beyond the incoming start is live; equality replaces."""
+    live_row = ReadinessEvaluationRecordMapper.to_row(
+        readiness_evaluation(lease_expires_at=STARTED_AT + timedelta(seconds=1)),
+    )
+    live_session = RecordingSession(
+        scalar_results=(
+            ReadinessClaimLockRow(
+                system_identity_id=SYSTEM_IDENTITY_ID,
+                worker_id=WORKER_ID,
+            ),
+            live_row,
+        ),
+    )
+    live_row_before = row_values(live_row)
+
+    with pytest.raises(ClaimUnavailableError) as captured:
+        readiness_claim(readiness_repository(live_session))
+
+    assert_rejection(captured.value, READYNESS_CLAIM_UNAVAILABLE_MESSAGE)
+    assert [
+        row for row in live_session.added
+        if not isinstance(row, ReadinessClaimLockRow)
+    ] == []
+    assert row_values(live_row) == live_row_before
+
+    expired_row = ReadinessEvaluationRecordMapper.to_row(
+        readiness_evaluation(
+            started_at=STARTED_AT - timedelta(seconds=300),
+            lease_expires_at=STARTED_AT,
+        ),
+    )
+    expired_session = RecordingSession(
+        scalar_results=(
+            ReadinessClaimLockRow(
+                system_identity_id=SYSTEM_IDENTITY_ID,
+                worker_id=WORKER_ID,
+            ),
+            expired_row,
+        ),
+    )
+
+    claimed = readiness_claim(readiness_repository(expired_session))
+
+    assert claimed.readiness_run_id == EVALUATION_ID
+    assert claimed.status is ReadinessEvaluationStatus.CLAIMED
+    assert claimed.started_at == STARTED_AT
+    assert claimed.lease_expires_at == LEASE_EXPIRES_AT
+    assert claimed.revision == 1
+    assert expired_row.completed_at == STARTED_AT
+    assert expired_row.status is ReadinessEvaluationStatus.ABANDONED
+
+
+def test_readiness_claim_persists_the_supplied_profile_verbatim() -> None:
+    """The selected profile belongs to orchestration and is stored untouched."""
+    session = RecordingSession(
+        scalar_results=(
+            ReadinessClaimLockRow(
+                system_identity_id=SYSTEM_IDENTITY_ID,
+                worker_id=WORKER_ID,
+            ),
+            None,
+        ),
+    )
+
+    claimed = readiness_claim(
+        readiness_repository(session),
+        profile_version="profile-kept-exactly",
+    )
+
+    assert claimed.operational_profile_id == OPERATIONAL_PROFILE_ID
+    assert claimed.operational_profile_version == "profile-kept-exactly"
+    evaluation_rows = [
+        row
+        for row in session.added
+        if isinstance(row, ReadinessEvaluationRecordRow)
+    ]
+    assert len(evaluation_rows) == 1
+    stored = evaluation_rows[0]
+    assert stored.operational_profile_id == OPERATIONAL_PROFILE_ID
+    assert stored.operational_profile_version == "profile-kept-exactly"
+    assert stored.system_identity_id == SYSTEM_IDENTITY_ID
+    assert stored.worker_id == WORKER_ID
+
+
+@pytest.mark.parametrize(
+    "status",
+    (ReadinessEvaluationStatus.CLAIMED, ReadinessEvaluationStatus.RUNNING),
+)
+def test_require_owned_live_readiness_claim_accepts_only_a_live_evaluation(
+    status: ReadinessEvaluationStatus,
+) -> None:
+    active = readiness_evaluation(status=status)
+    session = RecordingSession(
+        scalar_results=(ReadinessEvaluationRecordMapper.to_row(active),),
+    )
+
+    owned = readiness_repository(session).require_owned_live_claim_for_update(
+        EVALUATION_ID,
+        LEASE_EXPIRES_AT - timedelta(seconds=1),
+    )
+
+    assert owned == active
+    assert owned.operational_profile_id == OPERATIONAL_PROFILE_ID
+    assert owned.operational_profile_version == OTHER_PROFILE_VERSION
+    assert session.added == []
+    assert "update" not in statement_kinds(session)
+    assert_no_transaction_control(session)
+
+
+@pytest.mark.parametrize(
+    ("existing", "now"),
+    (
+        (None, STARTED_AT),
+        (readiness_evaluation(status=ReadinessEvaluationStatus.COMPLETED), STARTED_AT),
+        (readiness_evaluation(status=ReadinessEvaluationStatus.ABANDONED), STARTED_AT),
+        (readiness_evaluation(), LEASE_EXPIRES_AT),
+    ),
+)
+def test_require_owned_live_readiness_claim_rejects_missing_terminal_or_expired(
+    existing: ReadinessEvaluationRecord | None,
+    now: datetime,
+) -> None:
+    session = RecordingSession(
+        scalar_results=(
+            (ReadinessEvaluationRecordMapper.to_row(existing),)
+            if existing is not None
+            else (None,)
+        ),
+    )
+
+    with pytest.raises(ClaimUnavailableError) as captured:
+        readiness_repository(session).require_owned_live_claim_for_update(
+            EVALUATION_ID,
+            now,
+        )
+
+    assert_rejection(captured.value, READYNESS_CLAIM_UNAVAILABLE_MESSAGE)
+    assert session.scalar_statements[0]._for_update_arg is not None
+
+
+def test_readiness_report_owns_evidence_and_checks_require_explicit_report_id(
+) -> None:
+    repository = readiness_repository(RecordingSession())
+
+    repository.add_report(REPORT)
+    repository.add_checks(REPORT.report_id, REPORT.checks)
+
+    session = repository._session
+    report_rows = [
+        row for row in session.added if isinstance(row, OperationalReadinessReportRow)
+    ]
+    assert len(report_rows) == 1
+    assert report_rows[0].report_id == REPORT.report_id
+    assert report_rows[0].evidence == (
+        OperationalReadinessReportMapper.to_row(REPORT)[0].evidence
+    )
+    check_rows = [row for row in session.added if isinstance(row, ReadinessCheckRow)]
+    assert {row.report_id for row in check_rows} == {REPORT.report_id}
+    assert {row.check_id for row in check_rows} == {
+        check.check_id for check in REPORT.checks
+    }
+    assert not hasattr(repository, "_current_report_id")
+    assert not hasattr(repository, "add_evidence")
+    assert_no_transaction_control(session)
+
+
+def test_readiness_add_report_append_only_retry_matrix() -> None:
+    new_session = RecordingSession()
+    readiness_repository(new_session).add_report(REPORT)
+    assert [row.report_id for row in new_session.added] == [REPORT.report_id]
+
+    persisted = OperationalReadinessReportMapper.to_row(REPORT)[0]
+    identical_session = RecordingSession(scalar_results=(persisted,))
+    persisted_before = row_values(persisted)
+    readiness_repository(identical_session).add_report(REPORT)
+    assert identical_session.added == []
+    assert row_values(persisted) == persisted_before
+
+    divergent_report = REPORT.model_copy(
+        update={"warnings": ("configuration_integrity",)},
+    )
+    divergent_session = RecordingSession(scalar_results=(persisted,))
+    with pytest.raises(AppendOnlyConflictError) as captured:
+        readiness_repository(divergent_session).add_report(divergent_report)
+
+    assert str(captured.value) == "readiness report content conflict"
+    assert divergent_session.added == []
+    assert row_values(persisted) == persisted_before
+
+
+def test_readiness_add_checks_append_only_retry_matrix_per_check() -> None:
+    check = REPORT.checks[0]
+    persisted = ReadinessCheckMapper.to_row(check, report_id=REPORT.report_id)
+    divergent_check = readiness_check(
+        check.check_id,
+        status=ReadinessCheckStatus.FAIL,
+    )
+
+    new_session = RecordingSession(scalar_results=(None,))
+    readiness_repository(new_session).add_checks(REPORT.report_id, (check,))
+    assert [row.check_id for row in new_session.added] == [check.check_id]
+
+    identical_session = RecordingSession(scalar_results=(persisted,))
+    persisted_before = row_values(persisted)
+    readiness_repository(identical_session).add_checks(REPORT.report_id, (check,))
+    assert identical_session.added == []
+    assert row_values(persisted) == persisted_before
+
+    divergent_session = RecordingSession(scalar_results=(persisted,))
+    with pytest.raises(AppendOnlyConflictError) as captured:
+        readiness_repository(divergent_session).add_checks(
+            REPORT.report_id,
+            (divergent_check,),
+        )
+
+    assert str(captured.value) == "readiness check content conflict"
+    assert divergent_session.added == []
+    assert row_values(persisted) == persisted_before
+
+
+def test_readiness_add_checks_uses_the_explicit_mapper_with_report_id_kwarg(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[object] = []
+    patch_mapper(monkeypatch, ReadinessCheckMapper, "to_row", seen)
+    session = RecordingSession(scalar_results=(None,) * len(REPORT.checks))
+
+    readiness_repository(session).add_checks(REPORT.report_id, REPORT.checks)
+
+    assert seen == list(REPORT.checks)
+
+
+def test_readiness_get_returns_the_report_with_checks_in_canonical_order() -> None:
+    report_row, check_rows = OperationalReadinessReportMapper.to_row(REPORT)
+    session = RecordingSession(
+        scalar_results=(report_row,),
+        scalars_results=check_rows,
+    )
+
+    loaded = readiness_repository(session).get(REPORT.report_id)
+
+    assert loaded == REPORT
+    assert [check.check_id for check in loaded.checks] == sorted(
+        check.check_id for check in REPORT.checks
+    )
+    assert_no_transaction_control(session)
+
+
+def test_readiness_exists_reports_whether_the_report_row_is_present() -> None:
+    present = RecordingSession(scalar_results=(1,))
+    absent = RecordingSession(scalar_results=(None,))
+
+    assert readiness_repository(present).exists(REPORT.report_id) is True
+    assert readiness_repository(absent).exists(REPORT.report_id) is False
+
+
+def test_readiness_complete_links_the_report_id_and_advances_one_revision(
+) -> None:
+    locked = readiness_evaluation(
+        status=ReadinessEvaluationStatus.RUNNING,
+        revision=1,
+    )
+    session = RecordingSession(rowcount=1)
+
+    completed = readiness_repository(session).complete(locked, REPORT)
+
+    assert completed.readiness_run_id == EVALUATION_ID
+    assert completed.report_id == REPORT.report_id
+    assert completed.status is ReadinessEvaluationStatus.COMPLETED
+    assert completed.completed_at is not None
+    assert completed.revision == locked.revision + 1
+    assert "update" in statement_kinds(session)
+    assert_no_transaction_control(session)
