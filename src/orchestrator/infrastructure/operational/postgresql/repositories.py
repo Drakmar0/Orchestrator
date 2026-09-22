@@ -46,6 +46,7 @@ from orchestrator.infrastructure.operational.postgresql.mappers import (
     ReadinessEvaluationRecordMapper,
     ReadyGateDecisionMapper,
     ReadyTransitionRecordMapper,
+    OperationalAuditMapper,
 )
 from orchestrator.infrastructure.operational.postgresql.models import (
     CapabilityAssessmentRow,
@@ -58,6 +59,12 @@ from orchestrator.infrastructure.operational.postgresql.models import (
     ReadinessEvaluationRecordRow,
     ReadyGateDecisionRow,
     ReadyTransitionRecordRow,
+    OperationalAuditRecordRow,
+)
+from orchestrator.operational.contracts.audit import (
+    OperationalAuditCode,
+    OperationalAuditEventType,
+    OperationalAuditRecord,
 )
 from orchestrator.operational.contracts.capabilities import (
     CapabilityAssessment,
@@ -1264,3 +1271,144 @@ class SqlReadyGateRepository:
                 _READY_GATE_TRANSITION_REVISION_CHANGED,
             ) from None
         return updated
+
+
+_AUDIT_READ_FAILED = "operational audit record read failed"
+_AUDIT_MAPPING_FAILED = "operational audit record mapping failed"
+_AUDIT_WRITE_FAILED = "operational audit record write failed"
+_AUDIT_CONTENT_CONFLICT = "operational audit record content conflict"
+
+
+def _operational_audit_by_id(
+    audit_id: UUID,
+) -> Select[tuple[OperationalAuditRecordRow]]:
+    """Select one append-only operational audit record by its identifier."""
+    return select(OperationalAuditRecordRow).where(
+        OperationalAuditRecordRow.audit_id == audit_id,
+    )
+
+
+def _operational_audit_query(
+    *,
+    event_type: OperationalAuditEventType | None,
+    code: OperationalAuditCode | None,
+    system_identity_id: UUID | None,
+    worker_id: UUID | None,
+    correlation_id: UUID | None,
+    capability_id: str | None,
+) -> Select[tuple[OperationalAuditRecordRow]]:
+    """Select audit records combining only the provided filters with AND.
+
+    ``None`` filters are omitted entirely; the surviving predicates combine
+    conjunctively and the rows arrive in deterministic ``occurred_at ASC,
+    audit_id ASC`` order.
+    """
+    statement = select(OperationalAuditRecordRow)
+    filters = (
+        ("event_type", event_type),
+        ("code", code),
+        ("system_identity_id", system_identity_id),
+        ("worker_id", worker_id),
+        ("correlation_id", correlation_id),
+        ("capability_id", capability_id),
+    )
+    for name, value in filters:
+        if value is not None:
+            statement = statement.where(
+                getattr(OperationalAuditRecordRow, name) == value,
+            )
+    return statement.order_by(
+        OperationalAuditRecordRow.occurred_at,
+        OperationalAuditRecordRow.audit_id,
+    )
+
+
+def _operational_audit_order(
+    record: OperationalAuditRecord,
+) -> tuple[datetime, UUID]:
+    """Deterministic read order: ``occurred_at`` then ``audit_id``."""
+    return (record.occurred_at, record.audit_id)
+
+
+class SqlOperationalAuditRepository:
+    """PostgreSQL adapter for the committed ``OperationalAuditRepository`` port.
+
+    Audit records are append-only sanitized evidence guarded by the canonical
+    three-case matrix, and reads are deterministic, fully materialized domain
+    contracts. Everything happens inside the caller's transaction: no commit,
+    no rollback and no retries.
+    """
+
+    def __init__(self, session: Session) -> None:
+        self._session = session
+
+    def append(self, record: OperationalAuditRecord) -> None:
+        row = _fetch_row(
+            _AUDIT_READ_FAILED,
+            self._session,
+            _operational_audit_by_id(record.audit_id),
+        )
+        if row is not None:
+            persisted = _map_from_row(
+                _AUDIT_MAPPING_FAILED,
+                OperationalAuditMapper.from_row,
+                row,
+            )
+            if persisted != record:
+                raise AppendOnlyConflictError(_AUDIT_CONTENT_CONFLICT)
+            return
+        _add_row(
+            _AUDIT_WRITE_FAILED,
+            self._session,
+            _map_to_row(
+                _AUDIT_MAPPING_FAILED,
+                OperationalAuditMapper.to_row,
+                record,
+            ),
+        )
+
+    def get(self, audit_id: UUID) -> OperationalAuditRecord | None:
+        row = _fetch_row(
+            _AUDIT_READ_FAILED,
+            self._session,
+            _operational_audit_by_id(audit_id),
+        )
+        if row is None:
+            return None
+        return _map_from_row(
+            _AUDIT_MAPPING_FAILED,
+            OperationalAuditMapper.from_row,
+            row,
+        )
+
+    def query(
+        self,
+        *,
+        event_type: OperationalAuditEventType | None = None,
+        code: OperationalAuditCode | None = None,
+        system_identity_id: UUID | None = None,
+        worker_id: UUID | None = None,
+        correlation_id: UUID | None = None,
+        capability_id: str | None = None,
+    ) -> tuple[OperationalAuditRecord, ...]:
+        rows = _fetch_rows(
+            _AUDIT_READ_FAILED,
+            self._session,
+            _operational_audit_query(
+                event_type=event_type,
+                code=code,
+                system_identity_id=system_identity_id,
+                worker_id=worker_id,
+                correlation_id=correlation_id,
+                capability_id=capability_id,
+            ),
+        )
+        records = tuple(
+            _map_from_row(
+                _AUDIT_MAPPING_FAILED,
+                OperationalAuditMapper.from_row,
+                row,
+            )
+            for row in rows
+        )
+        return tuple(sorted(records, key=_operational_audit_order))

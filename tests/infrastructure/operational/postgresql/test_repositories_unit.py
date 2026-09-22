@@ -38,6 +38,7 @@ from orchestrator.infrastructure.operational.postgresql.mappers import (
     ReadinessEvaluationRecordMapper,
     ReadyGateDecisionMapper,
     ReadyTransitionRecordMapper,
+    OperationalAuditMapper,
 )
 from orchestrator.infrastructure.operational.postgresql.models import (
     CapabilityAssessmentRow,
@@ -49,6 +50,7 @@ from orchestrator.infrastructure.operational.postgresql.models import (
     ReadinessEvaluationRecordRow,
     ReadyGateDecisionRow,
     ReadyTransitionRecordRow,
+    OperationalAuditRecordRow,
 )
 from orchestrator.infrastructure.operational.postgresql.repositories import (
     SqlCapabilityRepository,
@@ -86,6 +88,11 @@ from orchestrator.operational.contracts.ready_gate import (
     ReadyGateOutcome,
     ReadyTransitionRecord,
     ReadyTransitionStatus,
+)
+from orchestrator.operational.contracts.audit import (
+    OperationalAuditCode,
+    OperationalAuditEventType,
+    OperationalAuditRecord,
 )
 from orchestrator.operational.ports.persistence import (
     AppendOnlyConflictError,
@@ -2800,3 +2807,221 @@ def test_ready_gate_put_transition_zero_rows_raises_without_retry_or_overwrite()
     assert len(session.statements) == 1
     assert session.added == []
     assert_no_transaction_control(session)
+
+
+## Operational Audit — Task 5
+
+AUDIT_ID_A = UUID("00000000-0000-0000-0000-000000000941")
+AUDIT_ID_B = UUID("00000000-0000-0000-0000-000000000942")
+CORRELATION_ID = UUID("00000000-0000-0000-0000-000000000943")
+CAUSATION_ID = UUID("00000000-0000-0000-0000-000000000944")
+
+
+def audit_repository(session: RecordingSession) -> object:
+    """Build the Task 5 adapter; the class is not implemented yet (RED)."""
+    return repositories.SqlOperationalAuditRepository(session)  # type: ignore[attr-defined]
+
+
+def audit_record(
+    *,
+    audit_id: UUID = AUDIT_ID_A,
+    occurred_at: datetime = NOW,
+) -> OperationalAuditRecord:
+    """Build one canonical READY_GATE_GRANTED audit fact (closed contract)."""
+    return OperationalAuditRecord(
+        audit_id=audit_id,
+        event_type=OperationalAuditEventType.READY_GATE_GRANTED,
+        code=OperationalAuditCode.GATE_GRANTED,
+        occurred_at=occurred_at,
+        system_identity_id=SYSTEM_IDENTITY_ID,
+        worker_id=WORKER_ID,
+        report_id=REPORT_ID,
+        decision_id=DECISION_ID,
+        transition_id=TRANSITION_ID_A,
+        capability_id=None,
+        correlation_id=CORRELATION_ID,
+        causation_id=CAUSATION_ID,
+        evidence_reference=PROVIDER_A,
+        provenance=PROVENANCE,
+    )
+
+
+def revocation_cleared_record(*, audit_id: UUID = AUDIT_ID_B) -> OperationalAuditRecord:
+    """Build one canonical CAPABILITY_REVOCATION_CLEARED audit fact."""
+    return OperationalAuditRecord(
+        audit_id=audit_id,
+        event_type=OperationalAuditEventType.CAPABILITY_REVOCATION_CLEARED,
+        code=OperationalAuditCode.CAPABILITY_REVOCATION_CLEARED,
+        occurred_at=NOW,
+        system_identity_id=SYSTEM_IDENTITY_ID,
+        worker_id=WORKER_ID,
+        report_id=None,
+        decision_id=None,
+        transition_id=None,
+        capability_id=CAPABILITY_ID_A,
+        correlation_id=CORRELATION_ID,
+        causation_id=CAUSATION_ID,
+        evidence_reference=None,
+        provenance=PROVENANCE,
+    )
+
+
+def test_audit_append_inserts_once_for_a_new_audit_id() -> None:
+    record = audit_record()
+    session = RecordingSession(scalar_results=(None,))
+
+    audit_repository(session).append(record)
+
+    assert len(session.added) == 1
+    assert isinstance(session.added[0], OperationalAuditRecordRow)
+    assert row_values(session.added[0]) == row_values(
+        OperationalAuditMapper.to_row(record),
+    )
+    assert statement_kinds(session) == ["select"]
+    assert session.deleted == []
+    assert_no_transaction_control(session)
+
+
+def test_audit_append_identical_retry_is_a_noop_without_mutation() -> None:
+    persisted = OperationalAuditMapper.to_row(audit_record())
+    persisted_before = row_values(persisted)
+    session = RecordingSession(scalar_results=(persisted,))
+
+    assert audit_repository(session).append(audit_record()) is None
+
+    assert session.added == []
+    assert session.deleted == []
+    assert row_values(persisted) == persisted_before
+    assert_no_transaction_control(session)
+
+
+def test_audit_append_divergent_retry_conflicts_and_keeps_the_original_row() -> None:
+    persisted = OperationalAuditMapper.to_row(audit_record())
+    persisted_before = row_values(persisted)
+    divergent = audit_record(occurred_at=NOW + timedelta(seconds=1))
+    session = RecordingSession(scalar_results=(persisted,))
+
+    with pytest.raises(AppendOnlyConflictError) as captured:
+        audit_repository(session).append(divergent)
+
+    assert session.added == []
+    assert session.deleted == []
+    assert row_values(persisted) == persisted_before
+    assert "update" not in statement_kinds(session)
+    assert_no_transaction_control(session)
+
+
+def test_audit_get_returns_the_domain_contract_when_present() -> None:
+    record = audit_record()
+    session = RecordingSession(
+        scalar_results=(OperationalAuditMapper.to_row(record),),
+    )
+
+    loaded = audit_repository(session).get(AUDIT_ID_A)
+
+    assert loaded == record
+    assert isinstance(loaded, OperationalAuditRecord)
+    assert not isinstance(loaded, OperationalAuditRecordRow)
+    assert isinstance(loaded.provenance, tuple)
+    assert where_values(session.scalar_statements[0]) == {"audit_id": AUDIT_ID_A}
+    assert statement_kinds(session) == ["select"]
+    assert_no_transaction_control(session)
+
+
+def test_audit_get_returns_none_when_absent() -> None:
+    session = RecordingSession(scalar_results=(None,))
+
+    assert audit_repository(session).get(AUDIT_ID_A) is None
+    assert_no_transaction_control(session)
+
+
+def test_audit_query_combines_all_typed_filters_with_and() -> None:
+    record = revocation_cleared_record()
+    session = RecordingSession(
+        scalars_results=(OperationalAuditMapper.to_row(record),),
+    )
+
+    records = audit_repository(session).query(
+        event_type=OperationalAuditEventType.CAPABILITY_REVOCATION_CLEARED,
+        code=OperationalAuditCode.CAPABILITY_REVOCATION_CLEARED,
+        system_identity_id=SYSTEM_IDENTITY_ID,
+        worker_id=WORKER_ID,
+        correlation_id=CORRELATION_ID,
+        capability_id=CAPABILITY_ID_A,
+    )
+
+    assert records == (record,)
+    assert where_values(session.scalars_statements[0]) == {
+        "event_type": OperationalAuditEventType.CAPABILITY_REVOCATION_CLEARED,
+        "code": OperationalAuditCode.CAPABILITY_REVOCATION_CLEARED,
+        "system_identity_id": SYSTEM_IDENTITY_ID,
+        "worker_id": WORKER_ID,
+        "correlation_id": CORRELATION_ID,
+        "capability_id": CAPABILITY_ID_A,
+    }
+    assert statement_kinds(session) == ["select"]
+    assert_no_transaction_control(session)
+
+
+def test_audit_query_omits_none_filters_and_returns_an_empty_tuple() -> None:
+    session = RecordingSession(scalars_results=())
+
+    records = audit_repository(session).query()
+
+    assert records == ()
+    assert where_values(session.scalars_statements[0]) == {}
+    assert_no_transaction_control(session)
+
+
+def test_audit_query_orders_occurred_at_then_audit_id() -> None:
+    session = RecordingSession(scalars_results=())
+
+    audit_repository(session).query(
+        event_type=OperationalAuditEventType.READY_GATE_GRANTED,
+    )
+
+    assert [clause.name for clause in session.scalars_statements[0]._order_by_clauses] == [
+        "occurred_at",
+        "audit_id",
+    ]
+
+
+def test_audit_query_is_deterministically_ordered_when_rows_arrive_inverted() -> None:
+    record_a = audit_record()
+    record_b = audit_record(audit_id=AUDIT_ID_B)
+    row_b = OperationalAuditMapper.to_row(record_b)
+    row_a = OperationalAuditMapper.to_row(record_a)
+    session = RecordingSession(scalars_results=(row_b, row_a))
+
+    records = audit_repository(session).query()
+
+    assert records == (record_a, record_b)
+
+
+def test_audit_query_materializes_rows_before_returning_them() -> None:
+    record_a = audit_record()
+    record_b = revocation_cleared_record()
+    row_a = OperationalAuditMapper.to_row(record_a)
+    row_b = OperationalAuditMapper.to_row(record_b)
+    session = RecordingSession(scalars_results=(row_a, row_b))
+
+    records = audit_repository(session).query()
+
+    row_a.event_type = OperationalAuditEventType.READY_GATE_DENIED
+    assert records[0].event_type is OperationalAuditEventType.READY_GATE_GRANTED
+    assert records == (record_a, record_b)
+    assert all(isinstance(record.provenance, tuple) for record in records)
+
+
+def test_audit_query_maps_every_row_through_the_explicit_mapper(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[object] = []
+    patch_mapper(monkeypatch, OperationalAuditMapper, "from_row", seen)
+    row_a = OperationalAuditMapper.to_row(audit_record())
+    row_b = OperationalAuditMapper.to_row(audit_record(audit_id=AUDIT_ID_B))
+    session = RecordingSession(scalars_results=(row_b, row_a))
+
+    audit_repository(session).query()
+
+    assert seen == [row_b, row_a]
