@@ -43,6 +43,7 @@ class OperationalAuditEventType(StrEnum):
         "ready_transition.applied_persistence_failed"
     )
     RUNTIME_READY_PUBLICATION_FAILED = "runtime.ready.publication_failed"
+    CAPABILITY_REVOKED = "capability.revoked"
     CAPABILITY_REVOCATION_CLEARED = "capability.revocation.cleared"
 
 
@@ -63,6 +64,7 @@ class OperationalAuditCode(StrEnum):
     GATE_DENIED_EVENT_PUBLICATION_FAILED = "GATE_DENIED_EVENT_PUBLICATION_FAILED"
     TRANSITION_APPLIED_PERSISTENCE_FAILED = "TRANSITION_APPLIED_PERSISTENCE_FAILED"
     RUNTIME_READY_EVENT_PUBLICATION_FAILED = "RUNTIME_READY_EVENT_PUBLICATION_FAILED"
+    CAPABILITY_REVOKED = "CAPABILITY_REVOKED"
     CAPABILITY_REVOCATION_CLEARED = "CAPABILITY_REVOCATION_CLEARED"
 
 
@@ -103,10 +105,22 @@ _CODES_BY_EVENT_TYPE = {
     OperationalAuditEventType.RUNTIME_READY_PUBLICATION_FAILED: frozenset(
         {OperationalAuditCode.RUNTIME_READY_EVENT_PUBLICATION_FAILED},
     ),
+    OperationalAuditEventType.CAPABILITY_REVOKED: frozenset(
+        {OperationalAuditCode.CAPABILITY_REVOKED},
+    ),
     OperationalAuditEventType.CAPABILITY_REVOCATION_CLEARED: frozenset(
         {OperationalAuditCode.CAPABILITY_REVOCATION_CLEARED},
     ),
 }
+
+# Administrative capability events: the capability is the sole subject, they
+# carry no gate identifiers, and they never reference an evidence artifact.
+_CAPABILITY_ADMIN_EVENTS = frozenset(
+    {
+        OperationalAuditEventType.CAPABILITY_REVOKED,
+        OperationalAuditEventType.CAPABILITY_REVOCATION_CLEARED,
+    },
+)
 
 
 def _canonical_provenance_key(entry: ProvenanceEntry) -> str:
@@ -172,18 +186,19 @@ class OperationalAuditRecord(ContractModel):
     def validate_event_shape(self) -> Self:
         if self.code not in _CODES_BY_EVENT_TYPE[self.event_type]:
             raise ValueError("code must match the operational audit event_type")
-        if self.event_type is OperationalAuditEventType.CAPABILITY_REVOCATION_CLEARED:
+        if self.event_type in _CAPABILITY_ADMIN_EVENTS:
+            event = self.event_type.value
             if self.capability_id is None:
-                raise ValueError("capability.revocation.cleared requires capability_id")
+                raise ValueError(f"{event} requires capability_id")
             for name, identifier in (
                 ("report_id", self.report_id),
                 ("decision_id", self.decision_id),
                 ("transition_id", self.transition_id),
             ):
                 if identifier is not None:
-                    raise ValueError(
-                        f"capability.revocation.cleared cannot contain {name}",
-                    )
+                    raise ValueError(f"{event} cannot contain {name}")
+            if self.evidence_reference is not None:
+                raise ValueError(f"{event} requires evidence_reference=None")
             return self
         if self.capability_id is not None:
             raise ValueError("gate audit events cannot contain capability_id")

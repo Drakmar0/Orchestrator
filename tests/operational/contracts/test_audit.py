@@ -61,13 +61,24 @@ NO_TRANSITION_EVENTS = (
 )
 
 
+REVOCATION_EVENT_NAMES = ("CAPABILITY_REVOKED", "CAPABILITY_REVOCATION_CLEARED")
+
+
+def is_capability_revocation_event(event_type: object) -> bool:
+    """Task 14 adds CAPABILITY_REVOKED; resolve it lazily, never at import."""
+    if event_type is OperationalAuditEventType.CAPABILITY_REVOCATION_CLEARED:
+        return True
+    revoked = getattr(OperationalAuditEventType, "CAPABILITY_REVOKED", None)
+    return revoked is not None and event_type is revoked
+
+
 def audit_record(
     *,
     event_type: OperationalAuditEventType = OperationalAuditEventType.READY_GATE_GRANTED,
     code: OperationalAuditCode = OperationalAuditCode.GATE_GRANTED,
     **overrides: object,
 ) -> OperationalAuditRecord:
-    revocation = event_type is OperationalAuditEventType.CAPABILITY_REVOCATION_CLEARED
+    revocation = is_capability_revocation_event(event_type)
     no_transition = event_type in NO_TRANSITION_EVENTS
     fields: dict[str, object] = dict(
         audit_id=AUDIT_ID, event_type=event_type, code=code, occurred_at=NOW,
@@ -104,9 +115,10 @@ def test_audit_event_types_match_the_closed_taxonomy() -> None:
         "READY_TRANSITION_APPLIED_PERSISTENCE_FAILED":
             "ready_transition.applied_persistence_failed",
         "RUNTIME_READY_PUBLICATION_FAILED": "runtime.ready.publication_failed",
+        "CAPABILITY_REVOKED": "capability.revoked",
         "CAPABILITY_REVOCATION_CLEARED": "capability.revocation.cleared",
     }
-    assert len(OperationalAuditEventType) == 10
+    assert len(OperationalAuditEventType) == 11
     assert "READY_GATE_PUBLICATION_FAILED" not in OperationalAuditEventType.__members__
 
 
@@ -120,8 +132,9 @@ def test_audit_codes_match_the_closed_taxonomy() -> None:
         "TRANSITION_ABANDONED_RESTART_RECONCILIATION",
         "GATE_GRANTED_EVENT_PUBLICATION_FAILED", "GATE_DENIED_EVENT_PUBLICATION_FAILED",
         "TRANSITION_APPLIED_PERSISTENCE_FAILED", "RUNTIME_READY_EVENT_PUBLICATION_FAILED",
+        "CAPABILITY_REVOKED",
         "CAPABILITY_REVOCATION_CLEARED"))
-    assert len(OperationalAuditCode) == 15
+    assert len(OperationalAuditCode) == 16
     for code in OperationalAuditCode:
         assert code.value == code.name
     assert "GATE_EVENT_PUBLICATION_FAILED" not in OperationalAuditCode.__members__
@@ -307,9 +320,10 @@ def test_capability_revocation_cleared_requires_only_capability_id() -> None:
     assert record.capability_id == CAPABILITY_ID
     assert (record.report_id, record.decision_id, record.transition_id) == (None, None, None)
     assert record.evidence_reference is None
-    assert audit_record(event_type=OperationalAuditEventType.CAPABILITY_REVOCATION_CLEARED,
-        code=OperationalAuditCode.CAPABILITY_REVOCATION_CLEARED,
-        evidence_reference=VALID_DIGEST).evidence_reference == VALID_DIGEST
+    with pytest.raises(ValidationError, match="evidence_reference"):
+        audit_record(event_type=OperationalAuditEventType.CAPABILITY_REVOCATION_CLEARED,
+            code=OperationalAuditCode.CAPABILITY_REVOCATION_CLEARED,
+            evidence_reference=VALID_DIGEST)
 
     with pytest.raises(ValidationError, match="capability_id"):
         audit_record(event_type=OperationalAuditEventType.CAPABILITY_REVOCATION_CLEARED,
@@ -435,3 +449,106 @@ def test_new_incident_events_accept_only_their_canonical_code(
             continue
         with pytest.raises(ValidationError, match="code"):
             audit_record(event_type=event_type, code=other)
+
+
+def test_capability_revoked_pins_the_exact_event_and_code_values() -> None:
+    assert OperationalAuditEventType.CAPABILITY_REVOKED == "capability.revoked"
+    assert OperationalAuditCode.CAPABILITY_REVOKED == "CAPABILITY_REVOKED"
+    assert OperationalAuditEventType.CAPABILITY_REVOKED.name == "CAPABILITY_REVOKED"
+    assert OperationalAuditCode.CAPABILITY_REVOKED.value == "CAPABILITY_REVOKED"
+
+
+@pytest.mark.parametrize("event_name", REVOCATION_EVENT_NAMES)
+def test_capability_revocation_events_require_capability_id_only(
+    event_name: str,
+) -> None:
+    event_type = getattr(OperationalAuditEventType, event_name)
+    code = getattr(OperationalAuditCode, event_name)
+    record = audit_record(event_type=event_type, code=code)
+
+    assert record.event_type is event_type
+    assert record.code is code
+    assert record.capability_id == CAPABILITY_ID
+    assert (record.report_id, record.decision_id, record.transition_id) == (
+        None, None, None)
+    assert record.evidence_reference is None
+    assert record.correlation_id == CORRELATION_ID
+    assert record.causation_id == CAUSATION_ID
+
+    with pytest.raises(ValidationError, match="capability_id"):
+        audit_record(event_type=event_type, code=code, capability_id=None)
+    for field, value in (("report_id", REPORT_ID), ("decision_id", DECISION_ID),
+                         ("transition_id", TRANSITION_ID)):
+        with pytest.raises(ValidationError, match=field):
+            audit_record(event_type=event_type, code=code, **{field: value})
+
+
+
+@pytest.mark.parametrize("event_name", REVOCATION_EVENT_NAMES)
+def test_capability_revocation_events_require_evidence_reference_none(
+    event_name: str,
+) -> None:
+    event_type = getattr(OperationalAuditEventType, event_name)
+    code = getattr(OperationalAuditCode, event_name)
+
+    assert audit_record(event_type=event_type, code=code).evidence_reference is None
+    for reference in (VALID_DIGEST, "/evidence/revocation.json",
+                      "https://example.test/evidence/1"):
+        with pytest.raises(ValidationError, match="evidence_reference"):
+            audit_record(event_type=event_type, code=code,
+                         evidence_reference=reference)
+
+
+@pytest.mark.parametrize("event_name", REVOCATION_EVENT_NAMES)
+def test_capability_revocation_events_accept_only_their_canonical_pair(
+    event_name: str,
+) -> None:
+    event_type = getattr(OperationalAuditEventType, event_name)
+    code = getattr(OperationalAuditCode, event_name)
+
+    for other in OperationalAuditCode:
+        if other is code:
+            continue
+        with pytest.raises(ValidationError, match="code"):
+            audit_record(event_type=event_type, code=other)
+    for other_event in OperationalAuditEventType:
+        if other_event is event_type:
+            continue
+        with pytest.raises(ValidationError, match="code"):
+            audit_record(event_type=other_event, code=code)
+
+
+@pytest.mark.parametrize("event_name", REVOCATION_EVENT_NAMES)
+def test_capability_revocation_events_require_non_null_correlation_and_causation(
+    event_name: str,
+) -> None:
+    event_type = getattr(OperationalAuditEventType, event_name)
+    code = getattr(OperationalAuditCode, event_name)
+
+    for field in ("correlation_id", "causation_id"):
+        with pytest.raises(ValidationError):
+            audit_record(event_type=event_type, code=code, **{field: None})
+
+    root = audit_record(event_type=event_type, code=code, causation_id=CORRELATION_ID)
+    assert root.causation_id == CORRELATION_ID
+    assert root.causation_id is not None
+
+
+@pytest.mark.parametrize("event_name", REVOCATION_EVENT_NAMES)
+def test_capability_revocation_events_stay_sanitized_and_immutable(
+    event_name: str,
+) -> None:
+    event_type = getattr(OperationalAuditEventType, event_name)
+    code = getattr(OperationalAuditCode, event_name)
+    record = audit_record(event_type=event_type, code=code)
+
+    assert set(record.model_dump()).isdisjoint(FORBIDDEN_FIELD_NAMES)
+    assert set(record.model_dump()).issubset(OperationalAuditRecord.model_fields)
+    assert all(record.model_dump()[name] is None for name in
+               ("report_id", "decision_id", "transition_id", "evidence_reference"))
+    with pytest.raises(ValidationError):
+        record.code = OperationalAuditCode.GATE_GRANTED
+    with pytest.raises(ValidationError):
+        record.capability_id = "runtime.node"
+    with pytest.raises(ValidationError):
+        record.causation_id = None
