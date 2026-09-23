@@ -442,7 +442,7 @@ OperationalProfile
   requirements: tuple[OperationalCapabilityRequirement, ...]
 ```
 
-`RequirementLevel` contiene `REQUIRED` y `OPTIONAL`. No se repite un capability ID. El perfil inicial es `x13-windows-local-v0.1-c`, con versión `1`.
+`RequirementLevel` contiene `REQUIRED` y `OPTIONAL`. No se repite un capability ID. El perfil inicial es `worker.windows.local`, con versión `1`; el nombre expresa el alcance operacional y no queda ligado al hardware X13.
 
 Required:
 
@@ -570,6 +570,42 @@ ProbeDefinition
 
 La configuración rechaza combinaciones incompatibles. Los dos probe types con mutación controlada exigen su safety class homóloga.
 
+### ProfileCatalog inicial
+
+Task 15 expone exactamente `ProfileCatalog`, `ProfileCatalogLookupError`, `InvalidProfileCatalog` y `create_initial_profile_catalog()`. No existe un singleton público `INITIAL_PROFILE_CATALOG` y `ProfileCatalog()` no crea silenciosamente el catálogo inicial. Cada llamada a `create_initial_profile_catalog()` construye y valida una instancia nueva, estructuralmente equivalente a las demás.
+
+`ProfileCatalog` es un `dataclass(frozen=True, slots=True)` con colecciones públicas `operational_profiles`, `qualification_profiles` y `probes`, todas tuples. Puede mantener índices privados de sólo lectura, pero no expone `dict` o `list`, no conserva un backing mutable externo y no ofrece setters ni APIs `register`, `add`, `update`, `remove`, `replace` o `clear`. Sólo contiene contratos declarativos: nunca callables ejecutables, implementaciones de probes, comandos dinámicos, decisiones del engine ni comportamiento del runner.
+
+La superficie de lookup es exacta y no admite fallback, latest, fuzzy matching ni normalización silenciosa:
+
+```python
+def operational(self, profile_id: str, version: str) -> OperationalProfile: ...
+def qualification(self, capability_id: str, version: str) -> QualificationProfile: ...
+def probe(self, probe_id: str) -> ProbeDefinition: ...
+```
+
+Un lookup ausente lanza `ProfileCatalogLookupError(LookupError)` con uno de estos mensajes exactos, sin enumerar el contenido del catálogo ni exponer comandos, paths, environment o secretos:
+
+- `unknown operational profile: <profile_id>@<version>`;
+- `unknown qualification profile: <capability_id>@<version>`;
+- `unknown probe: <probe_id>`.
+
+La construcción valida el grafo completo y lanza `InvalidProfileCatalog(ValueError)` con mensajes exactos:
+
+- `duplicate probe: <probe_id>`;
+- `duplicate qualification profile: <capability_id>@<version>`;
+- `duplicate operational profile: <profile_id>@<version>`;
+- `unknown probe reference: <probe_id>`;
+- `unknown dependency capability: <capability_id>`;
+- `unknown qualification requirement: <capability_id>@<version>`;
+- `probe capability mismatch: <probe_id>: expected <expected>, got <actual>`;
+- `duplicate probe reference: <probe_id>`;
+- `duplicate operational requirement: <capability_id>`.
+
+La validación exige unicidad de `probe_id`, `(capability_id, profile_version)` y `(profile_id, profile_version)`; verifica que cada probe required/optional exista y pertenezca a la capability del `QualificationProfile`; rechaza una referencia repetida o presente en ambos conjuntos; exige que cada dependencia tenga al menos un qualification profile; y resuelve cada requirement operacional a exactamente un qualification profile. Una capability no puede repetirse entre requirements required y optional.
+
+El único `OperationalProfile` inicial es `worker.windows.local@1`. Sus cinco requirements required son `runtime.python`, `vcs.git`, `shell.powershell`, `storage.local` y `os.windows`; sus cuatro requirements optional son `runtime.node`, `runtime.npm`, `editor.vscode` y `container.docker`. Todos referencian qualification profile version `"1"`.
+
 ### Profiles y policy values iniciales
 
 No existe un TTL global de qualification. Cada `QualificationProfile` fija su propio `ttl_seconds`:
@@ -582,20 +618,46 @@ No existe un TTL global de qualification. Cada `QualificationProfile` fija su pr
 | `storage.local` | 300 | `storage.local.resource_check`, `storage.local.self_cleaning_write` | ninguno | ninguna | `DEGRADE` sin uso inicial |
 | `os.windows` | 86400 | `os.windows.local_observation` | ninguno | ninguna | `DEGRADE` sin uso inicial |
 | `runtime.node` | 3600 | `runtime.node.presence`, `runtime.node.version` | ninguno | ninguna | `DEGRADE` sin uso inicial |
-| `runtime.npm` | 3600 | `runtime.npm.presence` | `runtime.npm.version` | `runtime.node` qualified y fresh en el mismo Worker | `DEGRADE` |
-| `editor.vscode` | 3600 | `editor.vscode.presence` | `editor.vscode.version` | ninguna | `DEGRADE` |
+| `runtime.npm` | 3600 | `runtime.npm.presence`, `runtime.npm.version` | ninguno | `runtime.node` | `DEGRADE` sin uso inicial |
+| `editor.vscode` | 3600 | `editor.vscode.presence`, `editor.vscode.version` | ninguno | ninguna | `DEGRADE` sin uso inicial |
 | `container.docker` | 3600 | `container.docker.presence`, `container.docker.cli_version` | ninguno | ninguna | `DEGRADE` sin uso inicial |
 
-Ninguna capability `REQUIRED` del baseline tiene probes optional. `IGNORE` permanece en el enum para perfiles futuros, pero ningún profile inicial lo usa. Un optional probe no-PASS de npm o VS Code produce capability `DEGRADED`; como ambas capabilities son `OPTIONAL` en el profile X13, readiness emite warning y nunca blocker sólo por ese resultado.
+Los nueve profiles iniciales usan `optional_failure_effect=DEGRADE`, `optional_probe_ids=()` y `provider_constraints=()`. `IGNORE` permanece en el enum sólo para perfiles futuros. `runtime.npm` declara exactamente `dependency_requirements=("runtime.node",)`; todos los demás declaran `()`. Esa string sólo identifica la capability: el `QualificationEngine` verifica que esté `QUALIFIED`, fresh y en el mismo Worker, sin DSL dentro del catálogo.
+
+El único threshold inicial pertenece a `storage.local@1` y es `ThresholdEntry(key="storage.local.minimum_free_bytes", value=104857600)`. Todos los demás profiles usan `operational_thresholds=()`.
+
+La matriz inicial contiene exactamente estos dieciocho probes. Los valores de policy son literales cerrados porque los campos committed son `str`: `NO_WORKDIR`, `EPHEMERAL_TEMP`, `SANITIZED_MINIMAL` y `NOT_APPLICABLE`. Todo probe que usa runner declara `command_id == probe_id`; los probes internos usan `None`. Todos tienen `timeout_seconds=5` y `max_output_bytes=4096`.
+
+| Probe ID | Capability | ProbeType | ProbeSafetyClass | command_id | working directory | environment |
+|---|---|---|---|---|---|---|
+| `runtime.python.presence` | `runtime.python` | `PRESENCE` | `SAFE_READ_ONLY` | mismo probe ID | `NO_WORKDIR` | `SANITIZED_MINIMAL` |
+| `runtime.python.version` | `runtime.python` | `VERSION` | `SAFE_READ_ONLY` | mismo probe ID | `NO_WORKDIR` | `SANITIZED_MINIMAL` |
+| `runtime.python.runtime_smoke` | `runtime.python` | `READ_ONLY_OPERATION` | `SAFE_READ_ONLY` | mismo probe ID | `NO_WORKDIR` | `SANITIZED_MINIMAL` |
+| `vcs.git.presence` | `vcs.git` | `PRESENCE` | `SAFE_READ_ONLY` | mismo probe ID | `NO_WORKDIR` | `SANITIZED_MINIMAL` |
+| `vcs.git.version` | `vcs.git` | `VERSION` | `SAFE_READ_ONLY` | mismo probe ID | `NO_WORKDIR` | `SANITIZED_MINIMAL` |
+| `shell.powershell.presence` | `shell.powershell` | `PRESENCE` | `SAFE_READ_ONLY` | mismo probe ID | `NO_WORKDIR` | `SANITIZED_MINIMAL` |
+| `shell.powershell.version` | `shell.powershell` | `VERSION` | `SAFE_READ_ONLY` | mismo probe ID | `NO_WORKDIR` | `SANITIZED_MINIMAL` |
+| `storage.local.resource_check` | `storage.local` | `RESOURCE_CHECK` | `SAFE_READ_ONLY` | `None` | `NOT_APPLICABLE` | `NOT_APPLICABLE` |
+| `storage.local.self_cleaning_write` | `storage.local` | `EPHEMERAL_SELF_CLEANING_PROBE` | `SANDBOXED_LOCAL_MUTATION` | mismo probe ID | `EPHEMERAL_TEMP` | `SANITIZED_MINIMAL` |
+| `os.windows.local_observation` | `os.windows` | `READ_ONLY_OPERATION` | `LOCAL_OBSERVATION` | `None` | `NOT_APPLICABLE` | `NOT_APPLICABLE` |
+| `runtime.node.presence` | `runtime.node` | `PRESENCE` | `SAFE_READ_ONLY` | mismo probe ID | `NO_WORKDIR` | `SANITIZED_MINIMAL` |
+| `runtime.node.version` | `runtime.node` | `VERSION` | `SAFE_READ_ONLY` | mismo probe ID | `NO_WORKDIR` | `SANITIZED_MINIMAL` |
+| `runtime.npm.presence` | `runtime.npm` | `PRESENCE` | `SAFE_READ_ONLY` | mismo probe ID | `NO_WORKDIR` | `SANITIZED_MINIMAL` |
+| `runtime.npm.version` | `runtime.npm` | `VERSION` | `SAFE_READ_ONLY` | mismo probe ID | `NO_WORKDIR` | `SANITIZED_MINIMAL` |
+| `editor.vscode.presence` | `editor.vscode` | `PRESENCE` | `SAFE_READ_ONLY` | mismo probe ID | `NO_WORKDIR` | `SANITIZED_MINIMAL` |
+| `editor.vscode.version` | `editor.vscode` | `VERSION` | `SAFE_READ_ONLY` | mismo probe ID | `NO_WORKDIR` | `SANITIZED_MINIMAL` |
+| `container.docker.presence` | `container.docker` | `PRESENCE` | `SAFE_READ_ONLY` | mismo probe ID | `NO_WORKDIR` | `SANITIZED_MINIMAL` |
+| `container.docker.cli_version` | `container.docker` | `VERSION` | `SAFE_READ_ONLY` | mismo probe ID | `NO_WORKDIR` | `SANITIZED_MINIMAL` |
 
 `runtime.python.runtime_smoke` es fijo, predefinido y allowlisted; sólo prueba ejecución local no destructiva del intérprete y nunca acepta código o comandos generados dinámicamente. `os.windows.local_observation` puede usar observación o API aprobada sin subprocess. `container.docker.cli_version` comprueba únicamente el CLI con semántica equivalente a `docker --version`: no requiere daemon, conexión a Docker Engine, Docker Desktop activo ni Docker como requisito global de READY.
+
+`ProfileCatalog` posee definiciones declarativas, IDs de dependencias, thresholds y constraints. `QualificationEngine` posee evaluación de dependencia qualified/fresh/same-Worker, sequencing y decisiones. `ProbeRunner` posee allowlist, ejecución con `shell=False`, timeout, output bounding y cleanup de mutación efímera. El catálogo nunca ejecuta probes.
 
 Los límites iniciales viven en profiles/policies, no en engines ni runners:
 
 - lease de qualification: 120 seconds;
 - lease de readiness: 120 seconds;
 - timeout estándar de command probes: 5 seconds;
-- timeout del probe PostgreSQL: 10 seconds;
 - captura cruda máxima de `SafeProbeRunner`: 4096 bytes antes de decoding;
 - `diagnostic_excerpt`: máximo 512 characters después de safe decoding y redaction;
 - `storage.local.minimum_free_bytes`: 104857600 bytes, exactamente 100 MiB.
@@ -607,7 +669,7 @@ El runner está separado del registry y aplica:
 - allowlist por `command_id`;
 - argumentos como secuencia, nunca texto de shell arbitrario;
 - `shell=False`, sin elevación y sin fallback automático a `cmd.exe /c`;
-- timeout obligatorio: 5 seconds para command probes estándar y 10 seconds para el probe PostgreSQL;
+- timeout obligatorio: 5 seconds para todos los command probes del catálogo inicial; Task 15 no define capability, profile, probe ni excepción de timeout para PostgreSQL;
 - captura cruda acotada a `max_output_bytes=4096` antes de decoding;
 - extracto diagnóstico separado, sanitizado y acotado a 512 characters;
 - working directory controlado;

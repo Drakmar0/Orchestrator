@@ -29,7 +29,7 @@
 - A run whose claim is lost or expired cannot persist results.
 - Qualification and readiness claims use fixed 120-second leases; V0.1-C has no lease-renewal subsystem or distributed lock.
 - Qualification TTL is profile-specific: 86400 seconds for Python, Git, PowerShell, and Windows; 300 for local storage; 3600 for Node, npm, VS Code, and Docker.
-- The readiness report TTL is 120 seconds. Standard command probes use 5-second timeouts; the PostgreSQL integrity probe uses 10 seconds.
+- The readiness report TTL is 120 seconds. Every initial Task 15 command probe uses a 5-second timeout; Task 15 defines no PostgreSQL qualification probe or timeout exception.
 - Safe probe capture is capped at 4096 raw bytes before decoding, and sanitized diagnostic excerpts are capped at 512 characters.
 - The local-storage minimum is exactly 104857600 bytes (100 MiB).
 - Every current-state update uses optimistic concurrency. Histories, results, reports, checks, decisions, and audit records are append-only.
@@ -179,7 +179,7 @@ def test_operational_profile_rejects_duplicate_capabilities() -> None:
     )
     with pytest.raises(ValidationError):
         OperationalProfile(
-            profile_id="x13-windows-local-v0.1-c",
+            profile_id="worker.windows.local",
             profile_version="1",
             requirements=(requirement, requirement),
         )
@@ -1175,24 +1175,26 @@ git commit -m "feat: manage operational capability state"
 
 **Interfaces:**
 - Consumes: operational/qualification profile contracts.
-- Produces: immutable `ProfileCatalog`, initial `x13-windows-local-v0.1-c` profile, and exact qualification profiles for its nine capabilities.
+- Produces: immutable `ProfileCatalog`, `create_initial_profile_catalog()`, initial `worker.windows.local@1` operational profile, nine exact qualification profiles and eighteen exact probe definitions.
 
 - [ ] **Step 1: Write profile-content RED tests**
 
 ```python
-def test_x13_profile_has_exact_required_and_optional_sets() -> None:
-    profile = catalog.operational("x13-windows-local-v0.1-c", "1")
+def test_factory_returns_distinct_structurally_equivalent_catalogs() -> None:
+    first = create_initial_profile_catalog()
+    second = create_initial_profile_catalog()
+    assert first is not second
+    assert first == second
+
+
+def test_initial_profile_has_exact_required_and_optional_sets() -> None:
+    profile = catalog.operational("worker.windows.local", "1")
     assert required_ids(profile) == {
         "runtime.python", "vcs.git", "shell.powershell", "storage.local", "os.windows",
     }
     assert optional_ids(profile) == {
         "runtime.node", "runtime.npm", "editor.vscode", "container.docker",
     }
-
-
-def test_cmd_version_probe_is_optional_for_npm_and_vscode() -> None:
-    assert catalog.qualification("runtime.npm", "1").optional_probe_ids == ("runtime.npm.version",)
-    assert catalog.qualification("editor.vscode", "1").optional_probe_ids == ("editor.vscode.version",)
 
 
 def test_initial_profile_ttls_are_explicit_per_capability() -> None:
@@ -1203,7 +1205,29 @@ def test_initial_profile_ttls_are_explicit_per_capability() -> None:
     }
 ```
 
-Assert this complete profile matrix:
+The Task 15 public construction surface is exactly `ProfileCatalog`, `ProfileCatalogLookupError`, `InvalidProfileCatalog` and `create_initial_profile_catalog()`. There is no public `INITIAL_PROFILE_CATALOG`, and `ProfileCatalog()` does not silently load defaults. `ProfileCatalog` is frozen and slotted; its three public collections are tuples and it exposes no registration or mutation API. It stores only declarative contracts and no executable callable, engine policy or runner behavior.
+
+Lookups are exact and have no fallback, latest, fuzzy matching or normalization. Unknown values raise `ProfileCatalogLookupError(LookupError)` with exact messages:
+
+- `unknown operational profile: <profile_id>@<version>`;
+- `unknown qualification profile: <capability_id>@<version>`;
+- `unknown probe: <probe_id>`.
+
+Construction raises `InvalidProfileCatalog(ValueError)` with the exact applicable message:
+
+- `duplicate probe: <probe_id>`;
+- `duplicate qualification profile: <capability_id>@<version>`;
+- `duplicate operational profile: <profile_id>@<version>`;
+- `unknown probe reference: <probe_id>`;
+- `unknown dependency capability: <capability_id>`;
+- `unknown qualification requirement: <capability_id>@<version>`;
+- `probe capability mismatch: <probe_id>: expected <expected>, got <actual>`;
+- `duplicate probe reference: <probe_id>`;
+- `duplicate operational requirement: <capability_id>`.
+
+RED covers each message and validates uniqueness of probes and profiles, existence and ownership of probe references, dependency capabilities, qualification requirements and duplicate capability requirements.
+
+Assert this complete qualification profile matrix; every profile has version `"1"`, `optional_probe_ids=()`, `provider_constraints=()` and `optional_failure_effect=DEGRADE`:
 
 | Capability | Required probes | Optional probes | Dependency |
 |---|---|---|---|
@@ -1213,11 +1237,36 @@ Assert this complete profile matrix:
 | `storage.local` | `storage.local.resource_check`, `storage.local.self_cleaning_write` | none | none |
 | `os.windows` | `os.windows.local_observation` | none | none |
 | `runtime.node` | `runtime.node.presence`, `runtime.node.version` | none | none |
-| `runtime.npm` | `runtime.npm.presence` | `runtime.npm.version` | fresh, qualified `runtime.node` on the same Worker |
-| `editor.vscode` | `editor.vscode.presence` | `editor.vscode.version` | none |
+| `runtime.npm` | `runtime.npm.presence`, `runtime.npm.version` | none | `runtime.node` |
+| `editor.vscode` | `editor.vscode.presence`, `editor.vscode.version` | none | none |
 | `container.docker` | `container.docker.presence`, `container.docker.cli_version` | none | none |
 
-All profiles use `OptionalFailureEffect.DEGRADE`; only npm and VS Code exercise it initially. No initial profile uses `IGNORE`. Assert `storage.local.minimum_free_bytes=104857600`, standard command timeout 5 seconds, PostgreSQL timeout 10 seconds, `max_output_bytes=4096`, exact safety classes/provider constraints, and no duplicate or unknown IDs. The Python smoke probe is fixed and allowlisted. Docker tests CLI version only and never requires a daemon.
+`runtime.npm` stores exactly `dependency_requirements=("runtime.node",)`; the engine later enforces qualified, fresh and same-Worker semantics. Every other dependency tuple is empty. The only threshold is `ThresholdEntry(key="storage.local.minimum_free_bytes", value=104857600)` on `storage.local@1`; every other threshold tuple is empty.
+
+Assert exactly these eighteen probes. All use `timeout_seconds=5` and `max_output_bytes=4096`. “same ID” means `command_id == probe_id`.
+
+| Probe ID | Capability | ProbeType | ProbeSafetyClass | command_id | cwd policy | environment policy |
+|---|---|---|---|---|---|---|
+| `runtime.python.presence` | `runtime.python` | `PRESENCE` | `SAFE_READ_ONLY` | same ID | `NO_WORKDIR` | `SANITIZED_MINIMAL` |
+| `runtime.python.version` | `runtime.python` | `VERSION` | `SAFE_READ_ONLY` | same ID | `NO_WORKDIR` | `SANITIZED_MINIMAL` |
+| `runtime.python.runtime_smoke` | `runtime.python` | `READ_ONLY_OPERATION` | `SAFE_READ_ONLY` | same ID | `NO_WORKDIR` | `SANITIZED_MINIMAL` |
+| `vcs.git.presence` | `vcs.git` | `PRESENCE` | `SAFE_READ_ONLY` | same ID | `NO_WORKDIR` | `SANITIZED_MINIMAL` |
+| `vcs.git.version` | `vcs.git` | `VERSION` | `SAFE_READ_ONLY` | same ID | `NO_WORKDIR` | `SANITIZED_MINIMAL` |
+| `shell.powershell.presence` | `shell.powershell` | `PRESENCE` | `SAFE_READ_ONLY` | same ID | `NO_WORKDIR` | `SANITIZED_MINIMAL` |
+| `shell.powershell.version` | `shell.powershell` | `VERSION` | `SAFE_READ_ONLY` | same ID | `NO_WORKDIR` | `SANITIZED_MINIMAL` |
+| `storage.local.resource_check` | `storage.local` | `RESOURCE_CHECK` | `SAFE_READ_ONLY` | `None` | `NOT_APPLICABLE` | `NOT_APPLICABLE` |
+| `storage.local.self_cleaning_write` | `storage.local` | `EPHEMERAL_SELF_CLEANING_PROBE` | `SANDBOXED_LOCAL_MUTATION` | same ID | `EPHEMERAL_TEMP` | `SANITIZED_MINIMAL` |
+| `os.windows.local_observation` | `os.windows` | `READ_ONLY_OPERATION` | `LOCAL_OBSERVATION` | `None` | `NOT_APPLICABLE` | `NOT_APPLICABLE` |
+| `runtime.node.presence` | `runtime.node` | `PRESENCE` | `SAFE_READ_ONLY` | same ID | `NO_WORKDIR` | `SANITIZED_MINIMAL` |
+| `runtime.node.version` | `runtime.node` | `VERSION` | `SAFE_READ_ONLY` | same ID | `NO_WORKDIR` | `SANITIZED_MINIMAL` |
+| `runtime.npm.presence` | `runtime.npm` | `PRESENCE` | `SAFE_READ_ONLY` | same ID | `NO_WORKDIR` | `SANITIZED_MINIMAL` |
+| `runtime.npm.version` | `runtime.npm` | `VERSION` | `SAFE_READ_ONLY` | same ID | `NO_WORKDIR` | `SANITIZED_MINIMAL` |
+| `editor.vscode.presence` | `editor.vscode` | `PRESENCE` | `SAFE_READ_ONLY` | same ID | `NO_WORKDIR` | `SANITIZED_MINIMAL` |
+| `editor.vscode.version` | `editor.vscode` | `VERSION` | `SAFE_READ_ONLY` | same ID | `NO_WORKDIR` | `SANITIZED_MINIMAL` |
+| `container.docker.presence` | `container.docker` | `PRESENCE` | `SAFE_READ_ONLY` | same ID | `NO_WORKDIR` | `SANITIZED_MINIMAL` |
+| `container.docker.cli_version` | `container.docker` | `VERSION` | `SAFE_READ_ONLY` | same ID | `NO_WORKDIR` | `SANITIZED_MINIMAL` |
+
+RED also pins: no PostgreSQL probe/profile/timeout assertion; fixed allowlisted and non-programmable Python smoke; Docker CLI-only with no daemon/Engine contact; catalog/engine/runner separation; no executable API or decision behavior on the catalog.
 
 - [ ] **Step 2: Run RED**
 
@@ -1230,21 +1279,27 @@ Expected: profile catalog and initial profiles are absent.
 - [ ] **Step 3: Implement the validated catalog and initial profiles**
 
 ```python
-INITIAL_PROFILE_ID = "x13-windows-local-v0.1-c"
-INITIAL_PROFILE_VERSION = "1"
-
+@dataclass(frozen=True, slots=True)
 class ProfileCatalog:
+    operational_profiles: tuple[OperationalProfile, ...]
+    qualification_profiles: tuple[QualificationProfile, ...]
+    probes: tuple[ProbeDefinition, ...]
+
     def operational(self, profile_id: str, version: str) -> OperationalProfile:
-        return self._operational[(profile_id, version)]
+        ...
 
     def qualification(self, capability_id: str, version: str) -> QualificationProfile:
-        return self._qualification[(capability_id, version)]
+        ...
 
     def probe(self, probe_id: str) -> ProbeDefinition:
-        return self._probes[probe_id]
+        ...
+
+
+def create_initial_profile_catalog() -> ProfileCatalog:
+    ...
 ```
 
-Store declarative contracts only. Reject unknown IDs/versions and duplicate probes; do not hardcode profile rules inside engines.
+Build fresh immutable tuples on every factory call and validate the complete graph at `ProfileCatalog` construction. Private read-only indexes are allowed; mutable public/backing state is not. Store declarative contracts only. `ProfileCatalog` owns definitions, dependency IDs, thresholds and constraints; `QualificationEngine` owns qualified/fresh/same-Worker evaluation, sequencing and decisions; `ProbeRunner` owns allowlisting, `shell=False`, timeout/output enforcement and ephemeral cleanup.
 
 - [ ] **Step 4: Run GREEN and contract regressions**
 
