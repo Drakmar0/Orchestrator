@@ -678,7 +678,45 @@ El runner está separado del registry y aplica:
 
 V0.1-C no afirma un límite de child processes impuesto por el sistema operativo. Prefiere paths absolutos resueltos por discovery.
 
-`MinimalProbeEnvironmentPolicy` no hereda `os.environ` completo. En Windows sólo puede copiar, cuando el probe lo declara necesario, `PATH`, `SYSTEMROOT`, `WINDIR`, `TEMP`, `TMP` y `PATHEXT`. El adaptador rechaza tokens, API keys, credenciales y variables no allowlisted.
+### Minimal probe environment policy
+
+Task 16 es propietaria de `src/orchestrator/operational/probe_environment.py`. Su superficie pública contiene exactamente `EnvironmentEntry`, `ProbeConfigurationError`, `MinimalProbeEnvironmentPolicy` y `WINDOWS_PROBE_ENVIRONMENT`; no expone conversores a mappings mutables.
+
+`EnvironmentEntry` es un `dataclass(frozen=True, slots=True)` con los campos exactos `name: str` y `value: str`. Un `name` que no sea `str` produce `TypeError("environment entry name must be str")`; un `value` que no sea `str` produce `TypeError("environment entry value must be str")`; un nombre vacío produce `ValueError("environment entry name must be non-empty")`. Un valor vacío es válido y se conserva. El tipo no normaliza, recorta, valida contra la allowlist ni consulta el environment global.
+
+`ProbeConfigurationError` deriva de `ValueError` y es el único error de configuración propio de esta policy. La allowlist Windows, que también fija la escritura y el orden canónicos, es exactamente:
+
+```python
+WINDOWS_PROBE_ENVIRONMENT: tuple[str, ...] = (
+    "PATH",
+    "SYSTEMROOT",
+    "WINDIR",
+    "TEMP",
+    "TMP",
+    "PATHEXT",
+)
+```
+
+La API de construcción es exacta:
+
+```python
+class MinimalProbeEnvironmentPolicy:
+    def build(
+        self,
+        host: Mapping[str, str],
+        required_names: tuple[str, ...],
+    ) -> tuple[EnvironmentEntry, ...]: ...
+```
+
+La única fuente de valores es el mapping `host` inyectado. `build()` nunca lee ni hereda `os.environ`, `os.getenv()`, `os.environ.copy()` o un equivalente global. Una petición vacía devuelve `()` sin copiar variables ni evaluar colisiones irrelevantes.
+
+Cada nombre solicitado se canonicaliza únicamente mediante `name.upper()`: no se recorta, reemplaza ni fuzzy-matchea. Duplicados después de esa canonicalización se colapsan en una sola petición. Un nombre canonicalizado fuera de la allowlist falla con `ProbeConfigurationError("probe environment variable not allowed: <CANONICAL_NAME>")`.
+
+Las claves de `host` se comparan mediante `host_key.upper()` sólo contra nombres allowlisted solicitados. Si ninguna coincide, falla con `ProbeConfigurationError("required probe environment variable missing: <CANONICAL_NAME>")`. Si más de una clave coincide, incluso con valores iguales, falla con `ProbeConfigurationError("ambiguous probe environment variable: <CANONICAL_NAME>")`. Colisiones de variables no solicitadas no afectan el resultado. Un valor `""` cuenta como presente y se preserva.
+
+La salida contiene únicamente variables solicitadas, allowlisted y presentes sin ambigüedad. Los nombres se escriben con la forma canónica de `WINDOWS_PROBE_ENVIRONMENT` y la tuple sigue siempre el orden de esa allowlist, independientemente del orden de `required_names` o de iteración de `host`. La tuple y sus entradas son inmutables.
+
+Task 16 termina en `tuple[EnvironmentEntry, ...]`. Task 17 convierte privadamente esa tuple en un `dict[str, str]` nuevo inmediatamente antes de cada invocación de subprocess; nunca lo mezcla con `os.environ`, no lo reutiliza entre invocaciones y no lo almacena en el catálogo ni en la policy.
 
 Un provider `.CMD` presente que no pueda invocarse con el runner seguro produce `PASS` en presence y `UNSUPPORTED` en version. Un profile que admita qualification por presencia declara el probe de version como optional; un probe required nunca queda satisfecho por `UNSUPPORTED`.
 

@@ -1324,12 +1324,20 @@ git commit -m "feat: define operational qualification profiles"
 - Create: `tests/operational/test_probe_environment.py`
 
 **Interfaces:**
-- Consumes: an injected host-environment mapping and probe declaration.
-- Produces: `MinimalProbeEnvironmentPolicy.build(required_names) -> tuple[EnvironmentEntry, ...]` and adapter conversion to a fresh subprocess mapping.
+- Consumes: an injected host-environment mapping and an explicit tuple of required variable names.
+- Produces: `MinimalProbeEnvironmentPolicy.build(host, required_names) -> tuple[EnvironmentEntry, ...]`.
+- Public module surface: `EnvironmentEntry`, `ProbeConfigurationError`, `MinimalProbeEnvironmentPolicy`, and `WINDOWS_PROBE_ENVIRONMENT` only.
+- Task 16 does not expose a mutable-mapping converter. Task 17 privately creates a fresh subprocess mapping immediately before each invocation.
 
-- [ ] **Step 1: Write environment allowlist RED tests**
+- [ ] **Step 1: Write immutable entry and allowlist RED tests**
 
 ```python
+def test_environment_entry_is_frozen_slotted_and_validated() -> None:
+    entry = EnvironmentEntry(name="TEMP", value="")
+    assert entry.name == "TEMP"
+    assert entry.value == ""
+
+
 def test_windows_probe_environment_copies_only_explicit_base_names() -> None:
     host = {"PATH": "p", "SYSTEMROOT": "s", "TOKEN": "secret", "API_KEY": "secret"}
     entries = policy.build(host, required_names=("PATH", "SYSTEMROOT"))
@@ -1338,13 +1346,65 @@ def test_windows_probe_environment_copies_only_explicit_base_names() -> None:
 
 
 def test_unknown_environment_name_is_rejected() -> None:
-    with pytest.raises(ProbeConfigurationError):
+    with pytest.raises(
+        ProbeConfigurationError,
+        match="^probe environment variable not allowed: HOME$",
+    ):
         policy.build({"HOME": "x"}, required_names=("HOME",))
 ```
 
-Test exact Windows allowlist `PATH`, `SYSTEMROOT`, `WINDIR`, `TEMP`, `TMP`, `PATHEXT`, case normalization, missing required names, fresh output, and no inherited environment.
+Pin `EnvironmentEntry` as a frozen, slotted dataclass with exact public fields `name: str` and `value: str`. Require these exact validation failures:
 
-- [ ] **Step 2: Run RED**
+```text
+environment entry name must be str
+environment entry value must be str
+environment entry name must be non-empty
+```
+
+An empty value is valid and preserved. `EnvironmentEntry` does not normalize names or inspect the process environment.
+
+Pin the exact ordered tuple:
+
+```python
+WINDOWS_PROBE_ENVIRONMENT: tuple[str, ...] = (
+    "PATH",
+    "SYSTEMROOT",
+    "WINDIR",
+    "TEMP",
+    "TMP",
+    "PATHEXT",
+)
+```
+
+- [ ] **Step 2: Write policy canonicalization and privacy RED tests**
+
+Test all observable behavior:
+
+- `required_names=()` returns exactly `()` without copying host variables or evaluating irrelevant collisions;
+- requested names use only `name.upper()` for canonicalization; whitespace is not stripped;
+- host keys match requested allowlisted names using only `host_key.upper()`;
+- output names use the uppercase spelling in `WINDOWS_PROBE_ENVIRONMENT`;
+- duplicate requested names collapse to one entry;
+- output order follows `WINDOWS_PROBE_ENVIRONMENT`, independent of requested-name and host insertion order;
+- allowlisted but unrequested host variables are not copied;
+- non-allowlisted and unrequested host variables are not copied;
+- an empty host value is present and preserved;
+- equivalent supplied mappings produce structurally equal tuples;
+- the returned value is a tuple and its entries are immutable.
+
+Require exact failures:
+
+```text
+probe environment variable not allowed: <CANONICAL_NAME>
+required probe environment variable missing: <CANONICAL_NAME>
+ambiguous probe environment variable: <CANONICAL_NAME>
+```
+
+For a requested name, two case-insensitive host matches are ambiguous even when their values are equal. A collision for an unrequested variable is ignored. Monkeypatch `os.environ` to prove that global values are never inherited and cannot satisfy a missing value in the injected `host` mapping.
+
+Assert that Task 16 exposes no public `to_dict`, `as_env`, `build_dict`, `subprocess_environment`, or equivalent mutable-mapping converter.
+
+- [ ] **Step 3: Run RED**
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest tests\operational\test_probe_environment.py -v -p no:cacheprovider
@@ -1352,22 +1412,46 @@ Test exact Windows allowlist `PATH`, `SYSTEMROOT`, `WINDIR`, `TEMP`, `TMP`, `PAT
 
 Expected: environment policy is missing.
 
-- [ ] **Step 3: Implement minimal immutable policy**
+- [ ] **Step 4: Implement the minimal immutable policy**
 
 ```python
-WINDOWS_PROBE_ENVIRONMENT = ("PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "PATHEXT")
+@dataclass(frozen=True, slots=True)
+class EnvironmentEntry:
+    name: str
+    value: str
+
+
+class ProbeConfigurationError(ValueError):
+    pass
+
+
+WINDOWS_PROBE_ENVIRONMENT: tuple[str, ...] = (
+    "PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "PATHEXT",
+)
 
 class MinimalProbeEnvironmentPolicy:
-    def build(self, host: Mapping[str, str], required_names: tuple[str, ...]) -> tuple[EnvironmentEntry, ...]:
-        requested = canonical_names(required_names)
-        if not set(requested) <= set(WINDOWS_PROBE_ENVIRONMENT):
-            raise ProbeConfigurationError("probe environment name is not allowed")
-        return tuple(EnvironmentEntry(name=name, value=host[name]) for name in requested)
+    def build(
+        self,
+        host: Mapping[str, str],
+        required_names: tuple[str, ...],
+    ) -> tuple[EnvironmentEntry, ...]:
+        ...
 ```
 
-Keep mutable mapping construction inside the subprocess adapter, immediately before invocation.
+`build()` uses only the injected `host` mapping. It canonicalizes requests, rejects non-allowlisted requests before copying output, resolves requested host keys case-insensitively, rejects requested collisions, rejects missing required variables, and emits immutable entries in allowlist order. It does not read `os.environ`, substitute defaults, or copy unrequested variables.
 
-- [ ] **Step 4: Run GREEN and privacy regressions**
+Keep mutable mapping construction private inside the Task-17 subprocess adapter, immediately before invocation:
+
+```python
+subprocess_environment = {
+    entry.name: entry.value
+    for entry in environment
+}
+```
+
+This mapping is fresh per invocation, is never merged with `os.environ`, and is not stored back in the profile catalog or Task-16 policy.
+
+- [ ] **Step 5: Run GREEN and privacy regressions**
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest tests\operational\test_probe_environment.py -q -p no:cacheprovider
@@ -1375,13 +1459,13 @@ Keep mutable mapping construction inside the subprocess adapter, immediately bef
 git diff --check
 ```
 
-- [ ] **Step 5: Commit**
+- [ ] **Step 6: Commit**
 
 ```powershell
 git add src/orchestrator/operational/probe_environment.py tests/operational/test_probe_environment.py
 git diff --cached --check
 .\.venv\Scripts\python.exe -m pytest tests\operational\test_probe_environment.py tests\infrastructure\discovery\test_runner.py -q -p no:cacheprovider
-git commit -m "feat: restrict qualification probe environment"
+git commit -m "feat: add minimal probe environment policy"
 ```
 
 ### Task 17: Safe Probe Runner
