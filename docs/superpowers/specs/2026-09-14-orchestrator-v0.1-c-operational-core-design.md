@@ -283,11 +283,11 @@ Para runtimes, cada observación produce su propio record y provider. `available
 
 Un provider runtime presente usa un `provider_reference` `sha256:` derivado del nombre y path normalizados; su `provider_fingerprint` incorpora además versión y arquitectura. Así un cambio de versión conserva la identidad del provider y dispara requalification, mientras un cambio de path crea una nueva identidad de provider. Un runtime ausente usa una referencia lógica estable `runtime:<normalized-name>:unavailable` y `provider_fingerprint=None`. El provider de `storage.local` usa un digest del path canónico, nunca el path personal en texto. Evidence conserva provenance y hechos sanitizados sin exponer paths personales completos.
 
-La ingestión sólo puede asignar como estado nuevo `OBSERVED`, `DEGRADED` o `UNAVAILABLE` bajo optimistic concurrency. Puede refrescar campos factuales de un record `QUALIFIED` o `REVOKED` preservando su estado según las reglas siguientes. Nunca produce `QUALIFICATION_PENDING`, `QUALIFIED` o `REVOKED`, nunca limpia una revocación y nunca ejecuta probes.
+La ingestión sólo puede asignar como estado nuevo `OBSERVED`, `DEGRADED` o `UNAVAILABLE` bajo optimistic concurrency. Puede refrescar campos factuales de un record `QUALIFIED` preservando su estado cuando la qualification continúa vigente. Nunca produce `QUALIFICATION_PENDING`, `QUALIFIED` o `REVOKED`, nunca limpia una revocación y nunca ejecuta probes.
 
 Al combinar una observación con estado ya persistido:
 
-- un record `REVOKED` conserva status y failure code; sólo actualiza los hechos observados y nunca se recupera implícitamente;
+- un record `REVOKED` se preserva completo y nunca se recupera ni se refresca implícitamente;
 - un record con claim `QUALIFICATION_PENDING` vigente no es sobrescrito por ingestión;
 - un record `QUALIFIED` conserva qualification cuando provider, dependency y Worker fingerprints siguen vigentes; actualiza `observed_at`, evidence y revision;
 - si cualquiera de esos fingerprints cambió, el record deja de ser efectivamente fresh, adopta el estado observado correspondiente y limpia los campos de qualification;
@@ -340,11 +340,67 @@ Invariantes:
 - `QUALIFIED` exige `provider_fingerprint`, `qualified_at`, `valid_until` y profile version;
 - `valid_until > qualified_at`;
 - estados distintos de `QUALIFIED` tienen `qualified_at`, `valid_until` y profile version en `None`;
-- `provider_fingerprint=None` sólo es válido cuando no existe un provider utilizable;
+- `provider_fingerprint=None` sólo es válido cuando `status=UNAVAILABLE`; todos los demás estados, incluidos `OBSERVED` y `REVOKED`, exigen fingerprint no nulo;
 - `REVOKED`, `DEGRADED` y `UNAVAILABLE` exigen `failure_code`;
 - `provider_reference` es una referencia normalizada y no incluye secretos.
 
 El registro ingiere observaciones sin elevarlas a `QUALIFIED`. El estado actual cambia reemplazando el contrato completo bajo optimistic concurrency.
+
+### CapabilityRegistry
+
+`CapabilityObservationIngestor` conserva la autoridad para interpretar el snapshot, combinar hechos técnicos con el estado suministrado y producir candidatos `CapabilityRecord` canónicos. `CapabilityRegistry` recibe esos candidatos; no consume snapshots crudos, no reinterpreta evidence y no modifica al ingestor. El registry aporta lookup durable, protección defensiva de estados, validación de revision, selección `add`/`put` y una única frontera transaccional mediante `OperationalUnitOfWork`.
+
+La API exacta es:
+
+```python
+class CapabilityRegistry:
+    def __init__(
+        self,
+        uow_factory: Callable[[], OperationalUnitOfWork],
+        system_identity_id: UUID,
+        clock: Callable[[], datetime],
+        uuid_factory: Callable[[], UUID],
+    ) -> None: ...
+
+    def ingest(
+        self,
+        observations: tuple[CapabilityRecord, ...],
+    ) -> tuple[CapabilityRecord, ...]: ...
+
+    def get_current(
+        self,
+        key: CapabilityKey,
+    ) -> CapabilityRecord | None: ...
+
+    def list_current(
+        self,
+        worker_id: UUID,
+    ) -> tuple[CapabilityRecord, ...]: ...
+
+    def revoke(
+        self,
+        key: CapabilityKey,
+        *,
+        correlation_id: UUID,
+        causation_id: UUID | None = None,
+    ) -> CapabilityRecord: ...
+
+    def clear_revocation(
+        self,
+        key: CapabilityKey,
+        *,
+        correlation_id: UUID,
+        causation_id: UUID | None = None,
+    ) -> CapabilityRecord: ...
+```
+
+No hay identidad global oculta, lecturas directas de reloj, generación directa de UUID ni acceso a repositorios fuera de la UoW. `InvalidCapabilityTransition(RuntimeError)` e `InvalidCapabilityCandidate(RuntimeError)` pertenecen al módulo de servicio `capability_registry.py`; no heredan de `OperationalPersistenceError` y exponen mensajes estables controlados por el proyecto.
+
+`ingest()` ordena candidatos por `worker_id.bytes`, `capability_id`, `provider_reference` y usa una sola UoW. Para una clave ausente acepta exclusivamente candidatos `OBSERVED`, `DEGRADED` o `UNAVAILABLE` con `revision == 1` y los persiste sin coerción mediante `add()`. Un candidato nuevo `QUALIFIED`, `QUALIFICATION_PENDING` o `REVOKED` es inválido. Para una clave durable `REVOKED` o `QUALIFICATION_PENDING`, preserva completo el record durable sin `put` ni incremento de revision.
+
+Para los demás records, la igualdad canónica compara todos los campos salvo `revision`. Contenido igual exige `candidate.revision == current.revision` y es no-op; una revision distinta produce `InvalidCapabilityCandidate("unchanged capability candidate revision does not match durable revision")`. Contenido cambiado exige `candidate.revision == current.revision + 1`; en otro caso produce `InvalidCapabilityCandidate("changed capability candidate revision does not follow durable revision")`. Una clave nueva con revision distinta de 1 produce `InvalidCapabilityCandidate("new capability candidate requires revision 1")`. Un candidato cambiado válido se escribe con `put(candidate, expected_revision=current.revision)`; el repositorio conserva la autoridad durable sobre CAS y el incremento exacto de revision.
+
+Una llamada con mutaciones hace exactamente un commit después del batch completo. Un batch enteramente no-op puede salir sin commit. Ningún error permite commit parcial ni retry automático. `OptimisticConcurrencyError` se propaga y los errores persistentes conservan su forma sanitizada. `get_current()` y `list_current()` no mutan ni hacen commit; la lista se ordena por `capability_id`, `provider_reference`.
 
 ### CapabilityAssessment
 
@@ -407,13 +463,21 @@ El engine consume el perfil y no hardcodea Windows como requisito universal.
 
 ### Revocación y freshness
 
-La requalification automática nunca cambia `REVOKED`. `clear_revocation()` es una operación explícita y auditada que sólo permite:
+La requalification automática nunca cambia `REVOKED`. `revoke()` permite la transición administrativa desde `OBSERVED`, `QUALIFICATION_PENDING`, `QUALIFIED`, `DEGRADED` o `UNAVAILABLE` hacia `REVOKED`. El caso `UNAVAILABLE` sólo puede revocarse cuando `provider_fingerprint is not None`; si es `None`, falla antes de `put`, audit o commit con `InvalidCapabilityTransition("revoke requires a capability with a provider fingerprint")`. No se sintetiza ni se infiere un fingerprint. Repetir `revoke()` sobre `REVOKED` es éxito idempotente sin escritura, audit ni commit.
+
+Una revocación real preserva la clave, provider reference y fingerprint, Worker fingerprint, `observed_at`, evidence y provenance. Establece `status=REVOKED`, `failure_code=ELIGIBILITY_REVOKED`, y limpia `qualified_at`, `valid_until`, `qualification_profile_version` y `dependency_fingerprint`. No fabrica una nueva observación: `observed_at` no cambia. El historial de qualification permanece en assessments y runs append-only.
+
+`clear_revocation()` es una operación explícita y auditada que sólo permite:
 
 ```text
 REVOKED -> OBSERVED
 ```
 
-La auditoría de esa operación usa el contrato genérico de C6: `event_type=capability.revocation.cleared`, `code=CAPABILITY_REVOCATION_CLEARED`, `capability_id` obligatorio y `report_id`, `decision_id` y `transition_id` en `None`. El Capability Registry sigue siendo la autoridad del estado; el audit record sólo registra el hecho.
+Para cualquier otro estado falla antes de `put`, audit o commit con `InvalidCapabilityTransition("clear_revocation requires REVOKED capability")`. El record resultante preserva los hechos técnicos de la revocación, mantiene `observed_at`, establece `status=OBSERVED` y `failure_code=None`, y mantiene en `None` `qualified_at`, `valid_until`, `qualification_profile_version` y `dependency_fingerprint`. Todo `REVOKED` creado por el registry tiene fingerprint no nulo, por lo que el `OBSERVED` resultante satisface el contrato existente.
+
+La revocación inicial usa `capability.revoked` / `CAPABILITY_REVOKED`; la limpieza usa `capability.revocation.cleared` / `CAPABILITY_REVOCATION_CLEARED`. Ambos audit records llevan `capability_id`, dejan `report_id`, `decision_id` y `transition_id` en `None`, usan `evidence_reference=None` y comparten la misma UoW que el cambio de capability. El orden es `require_for_update`, validación, `put(expected_revision=current.revision)`, `audit.append(record)`, commit. Una falla de audit o commit revierte ambos efectos; no existe retry automático.
+
+Los métodos reciben `correlation_id` obligatorio y `causation_id` opcional. El audit conserva `OperationalAuditRecord.causation_id: UUID`: si el caller omite causation se usa exactamente `correlation_id`; nunca se construye un audit con causation nula. Cada transición real consume una sola lectura de `clock()` y un `audit_id` de `uuid_factory()`. La provenance exacta es `(ProvenanceEntry(key="source", value="orchestrator.capability_registry.revoke"),)` para revoke y `(ProvenanceEntry(key="source", value="orchestrator.capability_registry.clear_revocation"),)` para clear. El Capability Registry conserva la autoridad del estado; el audit record sólo registra el hecho.
 
 Después puede ocurrir `OBSERVED -> QUALIFICATION_PENDING -> QUALIFIED`. No existe transición directa `REVOKED -> QUALIFIED`.
 
@@ -935,7 +999,7 @@ Cada boot comienza su ciclo operacional desde `INITIALIZING`, verifica PostgreSQ
 
 ### Naturaleza y autoridad
 
-`OperationalAuditRecord` es un contrato genérico, append-only, de auditoría operacional. No es específico del READY Gate: en V0.1-C registra decisiones del gate, resultados de transición, incidentes de publicación y la limpieza administrativa de revocación de capabilities.
+`OperationalAuditRecord` es un contrato genérico, append-only, de auditoría operacional. No es específico del READY Gate: en V0.1-C registra decisiones del gate, resultados de transición, incidentes de publicación, revocaciones administrativas de capabilities y su limpieza explícita.
 
 El audit record no es source of truth de ningún estado:
 
@@ -989,10 +1053,11 @@ class OperationalAuditEventType(StrEnum):
     READY_GATE_DENIED_PUBLICATION_FAILED = "ready_gate.denied.publication_failed"
     READY_TRANSITION_APPLIED_PERSISTENCE_FAILED = "ready_transition.applied_persistence_failed"
     RUNTIME_READY_PUBLICATION_FAILED = "runtime.ready.publication_failed"
+    CAPABILITY_REVOKED = "capability.revoked"
     CAPABILITY_REVOCATION_CLEARED = "capability.revocation.cleared"
 ```
 
-No existe `str` libre: `event_type` sólo acepta exactamente estos diez valores canónicos y el contrato rechaza cualquier otro. No existe un event type genérico de publicación fallida: el fallo de publicación del flujo `GRANTED` y el del flujo `DENIED` son hechos distintos y se expresan con eventos distintos. No se retienen aliases de los valores anteriores.
+No existe `str` libre: `event_type` sólo acepta exactamente estos once valores canónicos y el contrato rechaza cualquier otro. No existe un event type genérico de publicación fallida: el fallo de publicación del flujo `GRANTED` y el del flujo `DENIED` son hechos distintos y se expresan con eventos distintos. No se retienen aliases de los valores anteriores.
 
 ### OperationalAuditCode
 
@@ -1012,10 +1077,11 @@ class OperationalAuditCode(StrEnum):
     GATE_DENIED_EVENT_PUBLICATION_FAILED = "GATE_DENIED_EVENT_PUBLICATION_FAILED"
     TRANSITION_APPLIED_PERSISTENCE_FAILED = "TRANSITION_APPLIED_PERSISTENCE_FAILED"
     RUNTIME_READY_EVENT_PUBLICATION_FAILED = "RUNTIME_READY_EVENT_PUBLICATION_FAILED"
+    CAPABILITY_REVOKED = "CAPABILITY_REVOKED"
     CAPABILITY_REVOCATION_CLEARED = "CAPABILITY_REVOCATION_CLEARED"
 ```
 
-`OperationalAuditCode` es el tipo del campo `code` y contiene exactamente estos quince valores canónicos, sin aliases y sin un code genérico de fallo de publicación. `GateDenialCode` y `ReadyTransitionFailureCode` describen la decisión del gate y la fila de transición; son conceptos distintos y nunca se usan como el tipo del audit code. En particular, `GRANTED_EVENT_PUBLICATION_FAILED` es el failure code de la fila de transición y `TRANSITION_FAILED_EVENT_PUBLICATION` es el audit code del hecho auditado; del mismo modo `GRANTED_EVENT_PUBLICATION_FAILED` (failure code de fila) nunca se confunde con `GATE_GRANTED_EVENT_PUBLICATION_FAILED` (audit code del incidente).
+`OperationalAuditCode` es el tipo del campo `code` y contiene exactamente estos dieciséis valores canónicos, sin aliases y sin un code genérico de fallo de publicación. `GateDenialCode` y `ReadyTransitionFailureCode` describen la decisión del gate y la fila de transición; son conceptos distintos y nunca se usan como el tipo del audit code. En particular, `GRANTED_EVENT_PUBLICATION_FAILED` es el failure code de la fila de transición y `TRANSITION_FAILED_EVENT_PUBLICATION` es el audit code del hecho auditado; del mismo modo `GRANTED_EVENT_PUBLICATION_FAILED` (failure code de fila) nunca se confunde con `GATE_GRANTED_EVENT_PUBLICATION_FAILED` (audit code del incidente).
 
 `GATE_DENIED_INVALID_RUNTIME_STATE` existe en la taxonomía como registro externo del misuse de API descrito en C5; el método público del gate sigue lanzando `RuntimeError` sin consumir IDs ni reloj, sin crear decisión, transition record ni audit record.
 
@@ -1052,7 +1118,8 @@ Longitud total exacta: 71 caracteres. No es URL, no es ruta, no es payload y no 
 | `READY_GATE_DENIED_PUBLICATION_FAILED` | `GATE_DENIED_EVENT_PUBLICATION_FAILED` | `report_id`, `decision_id` | `transition_id`, `capability_id` | requerido |
 | `READY_TRANSITION_APPLIED_PERSISTENCE_FAILED` | `TRANSITION_APPLIED_PERSISTENCE_FAILED` | `report_id`, `decision_id`, `transition_id` | `capability_id` | requerido |
 | `RUNTIME_READY_PUBLICATION_FAILED` | `RUNTIME_READY_EVENT_PUBLICATION_FAILED` | `report_id`, `decision_id`, `transition_id` | `capability_id` | requerido |
-| `CAPABILITY_REVOCATION_CLEARED` | `CAPABILITY_REVOCATION_CLEARED` | `capability_id` | `report_id`, `decision_id`, `transition_id` | opcional |
+| `CAPABILITY_REVOKED` | `CAPABILITY_REVOKED` | `capability_id` | `report_id`, `decision_id`, `transition_id` | `None` |
+| `CAPABILITY_REVOCATION_CLEARED` | `CAPABILITY_REVOCATION_CLEARED` | `capability_id` | `report_id`, `decision_id`, `transition_id` | `None` |
 
 `READY_GATE_DENIED` admite exactamente estos codes: `GATE_DENIED_REPORT_EXPIRED`, `GATE_DENIED_REPORT_IDENTITY_MISMATCH`, `GATE_DENIED_REPORT_WORKER_MISMATCH`, `GATE_DENIED_POLICY_VERSION_MISMATCH`, `GATE_DENIED_REPORT_NOT_READY` y `GATE_DENIED_INVALID_RUNTIME_STATE`. El code corresponde exactamente al denial code de la `ReadyGateDecision` (`GATE_DENIED_REPORT_EXPIRED` ↔ `REPORT_EXPIRED`, `GATE_DENIED_REPORT_IDENTITY_MISMATCH` ↔ `REPORT_IDENTITY_MISMATCH`, `GATE_DENIED_REPORT_WORKER_MISMATCH` ↔ `REPORT_WORKER_MISMATCH`, `GATE_DENIED_POLICY_VERSION_MISMATCH` ↔ `POLICY_VERSION_MISMATCH`, `GATE_DENIED_REPORT_NOT_READY` ↔ `REPORT_NOT_READY`, `GATE_DENIED_INVALID_RUNTIME_STATE` ↔ `INVALID_RUNTIME_STATE`). La decisión conserva su orden canónico de reason codes y cada audit record registra exactamente un code.
 
@@ -1069,7 +1136,7 @@ Reconciliación del siguiente boot: un `PENDING` stale de un boot anterior nunca
 
 La evidencia de todo incidente usa exclusivamente `sha256:<64 hexadecimales en minúscula>` y referencia evidencia canónica sanitizada. Ningún audit record contiene texto de excepción, nombre de clase de excepción, traceback, SQL, stdout, stderr, el fallo crudo del EventBus, DSN, credencial, secreto, ruta, comando, payload arbitrario ni mapping.
 
-La taxonomía es cerrada y la matriz evento → code es completa: cada event type admite exactamente el code indicado (y, en `READY_GATE_DENIED`, uno de los seis `GATE_DENIED_*`), de modo que cualquier otro emparejamiento es un contrato inválido. Los diez event types y los quince codes listados son exhaustivos: un incidente operacional que no pueda expresarse con ellos no se registra con un code libre ni con un payload textual, y requiere decisión arquitectónica previa. La matriz anterior es completa para Task 5 y no admite valores adicionales.
+La taxonomía es cerrada y la matriz evento → code es completa: cada event type admite exactamente el code indicado (y, en `READY_GATE_DENIED`, uno de los seis `GATE_DENIED_*`), de modo que cualquier otro emparejamiento es un contrato inválido. Los once event types y los dieciséis codes listados son exhaustivos: un incidente operacional que no pueda expresarse con ellos no se registra con un code libre ni con un payload textual, y requiere decisión arquitectónica previa. La matriz anterior incluye la extensión de Task 14 y no admite valores adicionales.
 
 ### Sanitización
 
@@ -1083,14 +1150,14 @@ Nunca se guardan texto de excepción, nombre de clase de excepción, traceback, 
 
 ### Consumidores en V0.1-C
 
-- Task 14: `clear_revocation()` registra `capability.revocation.cleared` / `CAPABILITY_REVOCATION_CLEARED` con `capability_id` obligatorio y `report_id`, `decision_id` y `transition_id` en `None`. Registra la transición administrativa `REVOKED -> OBSERVED`; el Capability Registry sigue siendo la autoridad.
+- Task 14: `revoke()` registra `capability.revoked` / `CAPABILITY_REVOKED` y `clear_revocation()` registra `capability.revocation.cleared` / `CAPABILITY_REVOCATION_CLEARED`. Ambos exigen `capability_id`, dejan `report_id`, `decision_id` y `transition_id` en `None`, usan `evidence_reference=None` y comparten la UoW del cambio de estado. El Capability Registry sigue siendo la autoridad.
 - Tasks 29–30: los incidentes usan `READY_GATE_GRANTED_PUBLICATION_FAILED`, `READY_GATE_DENIED_PUBLICATION_FAILED`, `READY_TRANSITION_APPLIED_PERSISTENCE_FAILED` y `RUNTIME_READY_PUBLICATION_FAILED`, y Task 30 reconcilia el `PENDING` que puede dejar la persistencia fallida de `APPLIED`. Nunca se persiste texto de excepción ni payload crudo del fallo del EventBus.
 
 ## Puertos principales
 
 Los puertos mínimos son:
 
-- `CapabilityRepository`: get/list/upsert con expected revision y clear revocation;
+- `CapabilityRepository`: get/require/require-for-update/list/add/put con expected revision y assessments append-only; `CapabilityRegistry` es propietario de revoke/clear;
 - `CapabilityObservationIngestor`: mapping determinista desde `LocalRuntimeSnapshot` a records operacionales;
 - `QualificationRepository`: claims con lease y runs mutados bajo row lock con revision, sin `expected_revision` en su contrato; results y assessments append-only;
 - `ReadinessRepository`: evaluation claims con lease y evaluaciones mutadas bajo row lock con revision, sin `expected_revision` en su contrato; `add_report(report)` persiste el report con su evidence y `add_checks(report_id, checks)` persiste checks asociados explícitamente, sin API `add_evidence` separada;

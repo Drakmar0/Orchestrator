@@ -1060,70 +1060,110 @@ After this documentation checkpoint, Task 14 is the next implementation task.
 **Files:**
 - Create: `src/orchestrator/operational/capability_registry.py`
 - Create: `tests/operational/test_capability_registry.py`
+- Modify: `src/orchestrator/operational/contracts/audit.py`
+- Modify: `tests/operational/contracts/test_audit.py`
 
 **Interfaces:**
-- Consumes: `CapabilityRepository`, `OperationalUnitOfWorkFactory`, ingested records, ID/clock factories.
-- Produces: `CapabilityRegistry.ingest()`, `get_current()`, `list_current()`, `revoke()`, and `clear_revocation()`.
+- Consumes: canonical `CapabilityRecord` candidates from `CapabilityObservationIngestor`, `CapabilityKey`, `OperationalUnitOfWorkFactory`, system identity, and injected clock/UUID factories.
+- Produces: deterministic durable ingestion, read access, explicit revocation/clear transitions, stable domain errors, and atomic C6 audit records.
 
-- [ ] **Step 1: Write transition RED tests**
+The exact public surface is:
 
 ```python
-def test_clear_revocation_is_explicit_audited_and_returns_observed() -> None:
-    registry = registry_with(REVOKED_PYTHON)
-    result = registry.clear_revocation(REVOKED_PYTHON.key, expected_revision=4)
-    assert result.status is CapabilityRecordStatus.OBSERVED
-    assert result.qualified_at is None
-    assert registry.audit[-1].event_type == "capability.revocation.cleared"
+class InvalidCapabilityTransition(RuntimeError): ...
+class InvalidCapabilityCandidate(RuntimeError): ...
 
+class CapabilityRegistry:
+    def __init__(
+        self,
+        uow_factory: Callable[[], OperationalUnitOfWork],
+        system_identity_id: UUID,
+        clock: Callable[[], datetime],
+        uuid_factory: Callable[[], UUID],
+    ) -> None: ...
 
-def test_ingestion_never_clears_revoked_or_pending_state() -> None:
-    assert registry.ingest((OBSERVED_PYTHON,), existing=(REVOKED_PYTHON,))[0].status is CapabilityRecordStatus.REVOKED
+    def ingest(
+        self,
+        observations: tuple[CapabilityRecord, ...],
+    ) -> tuple[CapabilityRecord, ...]: ...
+
+    def get_current(self, key: CapabilityKey) -> CapabilityRecord | None: ...
+
+    def list_current(self, worker_id: UUID) -> tuple[CapabilityRecord, ...]: ...
+
+    def revoke(
+        self,
+        key: CapabilityKey,
+        *,
+        correlation_id: UUID,
+        causation_id: UUID | None = None,
+    ) -> CapabilityRecord: ...
+
+    def clear_revocation(
+        self,
+        key: CapabilityKey,
+        *,
+        correlation_id: UUID,
+        causation_id: UUID | None = None,
+    ) -> CapabilityRecord: ...
 ```
 
-Test direct `REVOKED -> QUALIFIED` rejection, revision conflicts, deterministic list order, assessment preservation, and transaction rollback.
+- [ ] **Step 1: Write complete Registry and audit-taxonomy RED tests**
+
+In `test_capability_registry.py`, cover every item below with controlled UoW/repository doubles and no PostgreSQL dependency:
+
+- Registry accepts canonical records and never reinterprets raw snapshots or modifies `CapabilityObservationIngestor`.
+- New `OBSERVED`, `DEGRADED`, and `UNAVAILABLE` candidates persist unchanged through `add`; `UNAVAILABLE` may validly retain `provider_fingerprint=None`. A new candidate requires revision 1 and rejects new `QUALIFIED`, `QUALIFICATION_PENDING`, and `REVOKED` states with `InvalidCapabilityCandidate`.
+- Canonical equality compares every record field except revision. An unchanged candidate requires the durable revision and is no-op; a changed candidate requires `current.revision + 1` and calls `put(candidate, expected_revision=current.revision)`. Invalid revision cases raise the exact stable candidate errors before add/put.
+- Candidate technical status/failure code, including a canonically preserved `QUALIFIED`, is never coerced. Durable `REVOKED` and `QUALIFICATION_PENDING` records remain entirely protected.
+- Candidate processing uses `worker_id.bytes`, `capability_id`, `provider_reference`; one UoW and one commit cover a mutating batch, while an all-no-op batch need not commit. An intermediate failure leaves no partial durability.
+- `get_current` returns record/`None`; `list_current` returns a tuple ordered by `capability_id`, `provider_reference`; neither commits.
+- Every allowed source (`OBSERVED`, `QUALIFICATION_PENDING`, `QUALIFIED`, `DEGRADED`, and `UNAVAILABLE` with non-null fingerprint) revokes to a valid `REVOKED` record. Preserve the key and technical/history-bearing fields, keep `observed_at`, set `failure_code=ELIGIBILITY_REVOKED`, and clear `qualified_at`, `valid_until`, `qualification_profile_version`, and `dependency_fingerprint`.
+- `UNAVAILABLE(provider_fingerprint=None)` fails exactly with `InvalidCapabilityTransition("revoke requires a capability with a provider fingerprint")` after `require_for_update` and before put/audit/commit. The durable record remains unchanged. Never synthesize a fingerprint.
+- Repeated revoke is idempotent without put, revision increment, audit, or required commit. Every registry-created `REVOKED` has non-null fingerprint.
+- Clear accepts only `REVOKED`, produces valid `OBSERVED`, preserves technical fields/fingerprint/evidence and `observed_at`, sets `failure_code=None`, and keeps all qualification-current fields and `dependency_fingerprint` in `None`. Other states raise `InvalidCapabilityTransition("clear_revocation requires REVOKED capability")` before put/audit/commit.
+- Both real transitions use `put(..., expected_revision=current.revision)`, then `audit.append`, then one commit in the same UoW. Audit/commit failures roll back the transition; `OptimisticConcurrencyError` propagates without retry.
+- Audit uses constructor `system_identity_id`, `uuid_factory()` audit ID, one `clock()` value, exact correlation, explicit causation or correlation fallback, `evidence_reference=None`, and exactly one provenance entry: `ProvenanceEntry(key="source", value="orchestrator.capability_registry.revoke")` or `ProvenanceEntry(key="source", value="orchestrator.capability_registry.clear_revocation")`.
+
+In `test_audit.py`, add RED coverage for the exact closed taxonomy extension:
+
+- `CAPABILITY_REVOKED = "capability.revoked"` and code `CAPABILITY_REVOKED`;
+- revoke and clear both require `capability_id`, forbid report/decision/transition IDs, require non-null correlation/causation, and require `evidence_reference=None`;
+- enum counts, event/code matrix, immutable fields, and sanitization remain exact.
 
 - [ ] **Step 2: Run RED**
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest tests\operational\test_capability_registry.py -v -p no:cacheprovider
+.\.venv\Scripts\python.exe -m pytest tests\operational\test_capability_registry.py tests\operational\contracts\test_audit.py -v -p no:cacheprovider --basetemp=.pytest_cache\temp\task14-red
 ```
 
-Expected: `CapabilityRegistry` is absent.
+Expected: `CapabilityRegistry` is absent and the committed audit taxonomy lacks `CAPABILITY_REVOKED`; collection remains valid.
 
-- [ ] **Step 3: Implement registry operations**
+- [ ] **Step 3: Implement the minimum Registry and closed audit extension**
 
-```python
-class CapabilityRegistry:
-    def clear_revocation(self, key: CapabilityKey, expected_revision: int) -> CapabilityRecord:
-        with self._uow_factory() as uow:
-            current = uow.capabilities.require(key)
-            if current.status is not CapabilityRecordStatus.REVOKED:
-                raise InvalidCapabilityTransition("clear requires REVOKED")
-            updated = to_observed_after_clear(current, self._clock())
-            uow.capabilities.put(updated, expected_revision=expected_revision)
-            uow.audit.add(build_revocation_clear_audit(updated, self._id_factory(), self._clock()))
-            uow.commit()
-            return updated
-```
+Keep `CapabilityRecordStatus` as the only status enum. `CapabilityObservationIngestor` remains the technical interpretation/merge owner and is not modified. Registry receives already-canonical `CapabilityRecord` candidates, validates their durable revision relationship, protects durable pending/revoked states, and uses only repositories exposed by its UoW.
+
+`OperationalAuditRecord.causation_id` remains mandatory `UUID`. Resolve omitted method causation as `correlation_id`; never pass `None` into the audit contract. Extend the audit enums and event/code shape only for the approved `CAPABILITY_REVOKED` pair, retaining the existing clear pair. Use `audit.append()`, never `audit.add()`.
+
+Do not modify `contracts/capabilities.py`, `capability_ingestion.py`, `test_capability_ingestion.py`, `ports/persistence.py`, PostgreSQL repositories/UoW, ORM, Alembic, or any Task 12 implementation. If GREEN appears to require a fifth file, stop and return to architectural Chat.
 
 Keep enrollment, trust, authorization, and probes outside the registry.
-
-`build_revocation_clear_audit` produces a C6 `OperationalAuditRecord` with `event_type=capability.revocation.cleared`, `code=CAPABILITY_REVOCATION_CLEARED`, required `capability_id`, `report_id`/`decision_id`/`transition_id` as `None`, mandatory `correlation_id`/`causation_id`, and non-empty canonical provenance. It carries no exception text, executable path, or provider reference, and the registry remains the authority for the `REVOKED -> OBSERVED` state.
 
 - [ ] **Step 4: Run GREEN and ingestion regressions**
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest tests\operational\test_capability_registry.py tests\operational\test_capability_ingestion.py -q -p no:cacheprovider
-.\.venv\Scripts\python.exe -m pytest -q -m "not postgres_integration" -p no:cacheprovider
+.\.venv\Scripts\python.exe -m pytest tests\operational\test_capability_registry.py tests\operational\contracts\test_audit.py tests\operational\test_capability_ingestion.py -q -p no:cacheprovider --basetemp=.pytest_cache\temp\task14-focused
+.\.venv\Scripts\python.exe -m pytest tests\operational\contracts tests\operational\test_ports.py -q -p no:cacheprovider --basetemp=.pytest_cache\temp\task14-contracts
+.\.venv\Scripts\python.exe -m pytest -q -m "not postgres_integration" -p no:cacheprovider --basetemp=.pytest_cache\temp\task14-full
 git diff --check
 ```
 
 - [ ] **Step 5: Commit**
 
 ```powershell
-git add src/orchestrator/operational/capability_registry.py tests/operational/test_capability_registry.py
+git add src/orchestrator/operational/capability_registry.py tests/operational/test_capability_registry.py src/orchestrator/operational/contracts/audit.py tests/operational/contracts/test_audit.py
 git diff --cached --check
-.\.venv\Scripts\python.exe -m pytest tests\operational\test_capability_registry.py tests\operational\test_capability_ingestion.py -q -p no:cacheprovider
+.\.venv\Scripts\python.exe -m pytest tests\operational\test_capability_registry.py tests\operational\contracts\test_audit.py tests\operational\test_capability_ingestion.py -q -p no:cacheprovider --basetemp=.pytest_cache\temp\task14-precommit
 git commit -m "feat: manage operational capability state"
 ```
 
