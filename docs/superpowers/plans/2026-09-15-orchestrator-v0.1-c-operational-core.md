@@ -1705,67 +1705,88 @@ git commit -m "feat: qualify local storage safely"
 
 ### Task 19: PostgreSQL Transaction-Rollback Integrity Probe
 
-**Files:**
+Task 19 owns the missing schema prerequisite and is split into a forward-schema phase, probe phase and read-only closure. Task 10 remains closed and its committed migrations are never rewritten. The actual Alembic head before Task 19 is `0002_v01c_readiness_claim_locks`; the new revision is `0003_v01c_operational_healthcheck` with that exact `down_revision`.
+
+**Phase A files:**
+- Modify: `src/orchestrator/infrastructure/operational/postgresql/models.py`
+- Modify: `tests/infrastructure/operational/postgresql/test_mappers.py`
+- Modify: `tests/infrastructure/operational/postgresql/test_migration_metadata.py`
+- Create: `migrations/versions/0003_v01c_operational_healthcheck.py`
+
+**Phase B files:**
 - Create: `src/orchestrator/infrastructure/operational/postgresql/integrity_probe.py`
 - Create: `tests/infrastructure/operational/postgresql/test_integrity_probe_unit.py`
 
 **Interfaces:**
-- Consumes: an injected connection factory, dedicated healthcheck namespace, clock/ID factories.
-- Produces: `PostgreSQLIntegrityProbe.run() -> ProbeResult` with guaranteed rollback.
-
-- [ ] **Step 1: Write transaction-sequence RED tests**
 
 ```python
-def test_integrity_probe_begins_writes_sentinel_reads_and_rolls_back(connection) -> None:
-    result = PostgreSQLIntegrityProbe(connection_factory(connection)).run()
-    assert result.outcome is ProbeOutcome.PASS
-    assert connection.calls == ["begin", "write_sentinel", "read_sentinel", "rollback", "close"]
+class PostgreSQLIntegrityProbeError(RuntimeError):
+    pass
 
 
-def test_unconfirmed_rollback_is_error(connection) -> None:
-    connection.rollback_confirmed = False
-    assert PostgreSQLIntegrityProbe(connection_factory(connection)).run().outcome is ProbeOutcome.ERROR
+class PostgreSQLIntegrityProbe:
+    def __init__(
+        self,
+        connection_factory: Callable[[], Connection],
+        clock: Callable[[], datetime],
+        uuid_factory: Callable[[], UUID],
+    ) -> None: ...
+
+    def run(
+        self,
+        *,
+        worker_id: UUID,
+        provider_reference: str,
+    ) -> ProbeResult: ...
 ```
 
-Verify no business table is referenced, the configured timeout is exactly 10 seconds, rollback runs after every intermediate failure, output is sanitized, and connection close is attempted exactly once.
+No constructor dependency has a default. There is no DSN, password, `SecretReference`, `Session` or public timeout argument. Each run returning a result uses two fresh connections, exactly two clock calls and two UUID calls. `sentinel_id` is the `probe_result_id`; the second UUID is `sentinel_value` and is never exposed.
 
-- [ ] **Step 2: Run RED**
+- [ ] **Phase A, Step 1: Write relation/migration RED tests**
 
-```powershell
-.\.venv\Scripts\python.exe -m pytest tests\infrastructure\operational\postgresql\test_integrity_probe_unit.py -v -p no:cacheprovider
+Extend the existing metadata tests to require exactly `orchestrator_healthcheck.integrity_sentinels` in canonical `Base.metadata`, represented by a SQLAlchemy Core `Table` rather than a mapped ORM class. Pin exactly `sentinel_id UUID NOT NULL PRIMARY KEY` followed by `sentinel_value UUID NOT NULL`, no foreign keys, checks, extra unique constraints or indexes. Pin revision `0003_v01c_operational_healthcheck`, parent `0002_v01c_readiness_claim_locks`, schema creation before table creation, table drop before schema drop, and a single Alembic head.
+
+Run RED with a fresh local basetemp. Expected: the Core table and forward migration are absent; all previously committed metadata/migration tests still pass.
+
+- [ ] **Phase A, Step 2: Add the forward schema contract**
+
+Attach the Core table to the existing `Base.metadata`; do not create another registry and do not add an ORM row class. Add only the new forward migration. Upgrade creates schema `orchestrator_healthcheck` and the exact two-column table. Downgrade drops the table and then the schema. Do not add role-specific GRANTs, runtime DDL, `create_all` or startup migration behavior.
+
+Run the complete metadata/mapper/migration unit suite and the full non-PostgreSQL suite. Stage exactly the four Phase-A files and commit:
+
+```text
+feat: add postgresql healthcheck relation
 ```
 
-Expected: integrity probe adapter is missing.
+- [ ] **Phase B, Step 1: Write complete integrity-probe RED tests**
 
-- [ ] **Step 3: Implement the dedicated rollback probe**
+Pin the API above and exact sequencing. The PASS primary connection does `open -> begin -> SET LOCAL statement_timeout = 10000 -> INSERT sentinel -> SELECT sentinel_value -> explicit rollback -> close`. Only after primary rollback/close, a new connection does `open -> begin -> SET LOCAL statement_timeout = 10000 -> SELECT 1 by sentinel_id -> require zero rows -> rollback -> close`. Confirming through the primary connection is invalid. No path executes COMMIT, DELETE, UPDATE, TRUNCATE, runtime DDL or a business/operational table.
 
-```python
-with connection.begin() as transaction:
-    write_healthcheck_sentinel(connection, sentinel)
-    assert read_healthcheck_sentinel(connection, sentinel)
-    transaction.rollback()
-    require_rollback_confirmation(transaction)
+Cover begin/write/read/value-mismatch/primary-rollback/primary-close/confirmation-open/confirmation-read/sentinel-survives/confirmation-rollback/confirmation-close failures; independent confirmation after primary rollback or close failure where technically possible; cleanup-failure precedence; two concurrent runs with distinct IDs; and exact two-clock/two-UUID lifecycle. A backwards clock raises exactly `PostgreSQLIntegrityProbeError("postgresql integrity probe clock moved backwards")`.
+
+Classify SQLSTATE `57014` as `TIMEOUT/TIMEOUT` with `postgresql integrity probe timed out`, and `42501` as `ERROR/PERMISSION_DENIED` with `postgresql integrity permission denied`, without inspecting exception text. Pin the fixed phase diagnostics and semantic matrix from the design spec. No exception text, SQL, DSN, credential, sentinel ID/value or raw database response may escape.
+
+Every returned result has the exact worker/provider arguments and one evidence item with `source="postgresql_integrity_probe"`, `key="postgresql.integrity"`, matching normalized value/diagnostic, no digest, `observed_at=completed_at` and provenance `(source, orchestrator.postgresql_integrity_probe)`.
+
+Run RED with a fresh local basetemp. Expected: `integrity_probe.py` and its public symbols are absent while all Phase-A tests remain green.
+
+- [ ] **Phase B, Step 2: Implement the rollback probe**
+
+Implement only the closed contract using SQLAlchemy Core operations against `orchestrator_healthcheck.integrity_sentinels`. PASS uses `normalized_value="postgresql-integrity-ok"`; all failures use `None`. Never commit and never delete a surviving sentinel. Missing runtime permissions are returned as the fixed permission-denied result rather than repaired.
+
+Run the focused integrity, database, metadata and PostgreSQL infrastructure unit suites, then the full non-PostgreSQL suite. Stage exactly the two Phase-B files and commit:
+
+```text
+feat: add postgresql integrity probe
 ```
 
-Use only the dedicated operational healthcheck relation created by migration. Never commit the sentinel.
+- [ ] **Phase C: Verify closure without changing files**
 
-- [ ] **Step 4: Run GREEN and database adapter regressions**
-
-```powershell
-.\.venv\Scripts\python.exe -m pytest tests\infrastructure\operational\postgresql\test_integrity_probe_unit.py tests\infrastructure\operational\postgresql\test_database.py -q -p no:cacheprovider
-git diff --check
-```
-
-- [ ] **Step 5: Commit**
-
-```powershell
-git add src/orchestrator/infrastructure/operational/postgresql/integrity_probe.py tests/infrastructure/operational/postgresql/test_integrity_probe_unit.py
-git diff --cached --check
-.\.venv\Scripts\python.exe -m pytest tests\infrastructure\operational\postgresql -q -m "not postgres_integration" -p no:cacheprovider
-git commit -m "feat: probe PostgreSQL integrity with rollback"
-```
+With fresh local basetemps, run the complete Task-19 unit scope and full non-PostgreSQL suite. Statically verify permitted SQL only, no COMMIT/DELETE/runtime DDL, no startup migration, no DSN/secret/sentinel leakage, one canonical metadata registry, exact migration chain `0001 -> 0002 -> 0003`, and clean working tree. Real PostgreSQL concurrency, privileges and surviving-row verification remain mandatory Task-31 gates.
 
 ### Task 20: Deterministic Qualification Policy
+
+**Precondition:** Tasks 18 and 19 are both closed. Task 18 may proceed independently after the Task-19 documentation correction, but Task 20 must not start while either prerequisite remains open.
 
 **Files:**
 - Create: `src/orchestrator/operational/qualification_policy.py`
@@ -2584,11 +2605,13 @@ def postgres_dsn() -> str:
 @pytest.mark.postgres_integration
 def test_real_postgresql_migration_uow_concurrency_and_rollback(postgres_dsn) -> None:
     database = migrated_isolated_database(postgres_dsn)
-    assert database.current_revision() == ("0002_v01c_readiness_claim_locks",)
+    assert database.current_revision() == ("0003_v01c_operational_healthcheck",)
     assert_real_repository_contracts(database)
     assert_claim_contention_and_lease_recovery(database)
     assert_integrity_probe_leaves_no_sentinel(database)
 ```
+
+The real migration gate also verifies that schema `orchestrator_healthcheck` and table `integrity_sentinels` exist with exactly the two UUID columns and primary key from Task 19; the runtime role has only the required schema usage and table select/insert capabilities; the probe uses an independent confirmation connection; concurrent probes use distinct sentinel IDs; successful and normally interrupted runs leave zero committed sentinel rows; no DELETE masks rollback defects; no business/operational table is touched; and no SQL, DSN, credential or sentinel value leaks through results, evidence or public errors. Task 31 verifies this relation and behavior but never creates or repairs them.
 
 The fixture creates an isolated schema/database namespace and cleans it without logging the DSN. RED must reflect missing or incorrect real adapter behavior, never SQLite success.
 
