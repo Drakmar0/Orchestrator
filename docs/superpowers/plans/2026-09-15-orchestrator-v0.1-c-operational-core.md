@@ -1471,70 +1471,164 @@ git commit -m "feat: add minimal probe environment policy"
 ### Task 17: Safe Probe Runner
 
 **Files:**
-- Create: `src/orchestrator/infrastructure/operational/probes.py`
-- Create: `tests/infrastructure/operational/test_probe_runner.py`
+- Create: `src/orchestrator/operational/contracts/providers.py`
+- Create: `tests/operational/contracts/test_providers.py`
+- Create, then extend: `src/orchestrator/infrastructure/operational/probes.py`
+- Create, then extend: `tests/infrastructure/operational/test_probe_runner.py`
 
 **Interfaces:**
-- Consumes: `ProbeDefinition`, profile allowlist, minimal environment entries, clock/ID factories, and an injected subprocess supplier.
-- Produces: `SafeProbeRunner.run(definition, provider, environment) -> ProbeResult`.
+- `ProviderHandle(worker_id, provider_reference, executable_path, provider_kind)` preserves discovery's resolved absolute path association without encoding a path in `provider_reference`.
+- `BoundedSubprocessExecutor.run(*, argv, cwd, env, timeout_seconds, max_output_bytes) -> SubprocessResult` is the concrete shell-free Windows-safe subprocess boundary.
+- `SafeProbeRunner(executor, clock, uuid_factory).run(definition, provider, environment) -> ProbeResult` validates a complete static definition, serializes calls per runner, and constructs sanitized results.
 
-- [ ] **Step 1: Write runner safety and outcome RED tests**
+- [ ] **Phase A, Step 1: Write ProviderKind and ProviderHandle RED tests**
 
-```python
-def test_runner_uses_sequence_shell_false_timeout_and_controlled_cwd() -> None:
-    result = runner.run(VERSION_PROBE, PYTHON_PROVIDER, MINIMAL_ENV)
-    assert result.outcome is ProbeOutcome.PASS
-    invocation.assert_called_once_with(
-        (PYTHON_PATH, "--version"), shell=False, timeout=5,
-        cwd=CONTROLLED_CWD, env=EXPECTED_ENV, capture_output=True,
-    )
+Pin exact `__all__`, enum values, frozen/slotted field order and type hints. Validate UUID, non-empty string reference, `isinstance(path, Path)`, absolute path without literal `..`, exact `ProviderKind`, exact messages, and absence of filesystem access or path normalization. Include a concrete Windows `Path` acceptance case.
 
-
-def test_cmd_provider_never_falls_back_to_shell() -> None:
-    result = runner.run(VERSION_PROBE, NPM_CMD_PROVIDER, MINIMAL_ENV)
-    assert result.outcome is ProbeOutcome.UNSUPPORTED
-    invocation.assert_not_called()
-```
-
-Cover allowlist rejection, one invocation at a time, the 5-second standard timeout, truncation/rejection at 4096 raw bytes before decode, a sanitized diagnostic excerpt capped at 512 characters, invalid output, permission error, missing executable, digest policy, cleanup of raw output, and UTC timestamps. Add explicit `.CMD` cases where npm/VS Code presence passes but version is `UNSUPPORTED`; never invoke `cmd.exe /c` or `shell=True`.
-
-- [ ] **Step 2: Run RED**
+- [ ] **Phase A, Step 2: Run RED, implement only provider contracts, verify, and commit**
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest tests\infrastructure\operational\test_probe_runner.py -v -p no:cacheprovider
+.\.venv\Scripts\python.exe -m pytest tests\operational\contracts\test_providers.py -v -p no:cacheprovider --basetemp=.pytest_cache\temp\task17-provider-red
 ```
 
-Expected: `SafeProbeRunner` is missing.
+Expected RED: provider module/symbols absent. Implement only `ProviderKind`, `ProviderHandle`, exact validation and exact `__all__`; do not implement subprocess or runner behavior.
 
-- [ ] **Step 3: Implement the restricted adapter**
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\operational\contracts\test_providers.py tests\operational\contracts -q -p no:cacheprovider --basetemp=.pytest_cache\temp\task17-provider-green
+git diff --check
+git add src/orchestrator/operational/contracts/providers.py tests/operational/contracts/test_providers.py
+git diff --cached --check
+git commit -m "feat: define executable provider handles"
+```
+
+Phase B must start at that exact commit.
+
+- [ ] **Phase B, Step 1: Write bounded-executor RED tests**
+
+Create `test_probe_runner.py` with only tests for `SubprocessResult`, both error types, `SubprocessExecutor` surface and `BoundedSubprocessExecutor`. Pin:
+
+- `SubprocessResult` frozen/slotted fields and `type(...) is ...` validation, including rejection of bool, bytearray and memoryview;
+- public `__all__` entries implemented in this phase;
+- exact constructor `BoundedSubprocessExecutor(popen_factory=subprocess.Popen, monotonic=time.monotonic)`;
+- input validation for positive timeout/output limit;
+- sequence argv, `shell=False`, `stdin=DEVNULL`, binary pipes, caller `cwd`/`env`;
+- two reader threads, combined bound, exact-at-limit success and discarded overshoot;
+- constants 4096-byte chunk, 0.01-second poll, 0.5-second terminate grace;
+- sanitized timeout and mandatory terminate/wait/kill/wait/join/close;
+- reader failure on either pipe, discarded partial output and fixed sanitized error;
+- event precedence: output limit, reader failure, timeout, completion;
+- no unbounded `communicate()` capture and no leakage of path, argv, env, output or exception text.
+
+- [ ] **Phase B, Step 2: Run RED, implement the executor only, verify, and commit**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\infrastructure\operational\test_probe_runner.py -v -p no:cacheprovider --basetemp=.pytest_cache\temp\task17-executor-red
+```
+
+Implement `SubprocessExecutor`, `SubprocessResult`, `ProbeOutputLimitExceeded`, `ProbeExecutionError` and `BoundedSubprocessExecutor`. Leave `SafeProbeRunner` behavior absent; do not add runner/parser tests.
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\infrastructure\operational\test_probe_runner.py tests\operational\contracts\test_providers.py tests\operational\test_probe_environment.py -q -p no:cacheprovider --basetemp=.pytest_cache\temp\task17-executor-green
+git diff --check
+git add src/orchestrator/infrastructure/operational/probes.py tests/infrastructure/operational/test_probe_runner.py
+git diff --cached --check
+git commit -m "feat: add bounded subprocess executor"
+```
+
+Phase C must start at that exact commit.
+
+- [ ] **Phase C, Step 1: Extend RED tests for SafeProbeRunner**
+
+Pin the exact API:
 
 ```python
 class SafeProbeRunner:
-    def run(self, definition: ProbeDefinition, provider: ProviderHandle, environment: tuple[EnvironmentEntry, ...]) -> ProbeResult:
-        if definition.command_id not in self._allowlist:
-            raise ProbeConfigurationError("probe command is not allowed")
-        with self._single_invocation_lock:
-            return self._invoke_without_shell(definition, provider, environment)
+    def __init__(
+        self,
+        executor: SubprocessExecutor,
+        clock: Callable[[], datetime],
+        uuid_factory: Callable[[], UUID],
+    ) -> None: ...
+
+    def run(
+        self,
+        definition: ProbeDefinition,
+        provider: ProviderHandle,
+        environment: tuple[EnvironmentEntry, ...],
+    ) -> ProbeResult: ...
 ```
 
-No API accepts a shell command string. Do not reuse `DiscoveryCommandRunner` if doing so would mix allowlists or evidence taxonomies; shared private normalization helpers are allowed after tests pass.
+The runner owns one private `threading.Lock`; none of its dependencies has a default, and no lock, registry or parser is injectable. Extend the same test file to cover every contract below.
 
-- [ ] **Step 4: Run GREEN and discovery-runner regressions**
+The complete private static allowlist contains exactly these shapes; in all rows `command_id == probe_id`, timeout is 5, max output is 4096, cwd policy is `"NO_WORKDIR"`, and environment policy is `"SANITIZED_MINIMAL"`:
+
+| Probe ID | capability_id | ProbeType | ProbeSafetyClass |
+|---|---|---|---|
+| `runtime.python.presence` | `runtime.python` | `PRESENCE` | `SAFE_READ_ONLY` |
+| `runtime.python.version` | `runtime.python` | `VERSION` | `SAFE_READ_ONLY` |
+| `runtime.python.runtime_smoke` | `runtime.python` | `READ_ONLY_OPERATION` | `SAFE_READ_ONLY` |
+| `vcs.git.presence` | `vcs.git` | `PRESENCE` | `SAFE_READ_ONLY` |
+| `vcs.git.version` | `vcs.git` | `VERSION` | `SAFE_READ_ONLY` |
+| `shell.powershell.presence` | `shell.powershell` | `PRESENCE` | `SAFE_READ_ONLY` |
+| `shell.powershell.version` | `shell.powershell` | `VERSION` | `SAFE_READ_ONLY` |
+| `runtime.node.presence` | `runtime.node` | `PRESENCE` | `SAFE_READ_ONLY` |
+| `runtime.node.version` | `runtime.node` | `VERSION` | `SAFE_READ_ONLY` |
+| `runtime.npm.presence` | `runtime.npm` | `PRESENCE` | `SAFE_READ_ONLY` |
+| `runtime.npm.version` | `runtime.npm` | `VERSION` | `SAFE_READ_ONLY` |
+| `editor.vscode.presence` | `editor.vscode` | `PRESENCE` | `SAFE_READ_ONLY` |
+| `editor.vscode.version` | `editor.vscode` | `VERSION` | `SAFE_READ_ONLY` |
+| `container.docker.presence` | `container.docker` | `PRESENCE` | `SAFE_READ_ONLY` |
+| `container.docker.cli_version` | `container.docker` | `VERSION` | `SAFE_READ_ONLY` |
+
+Validation while holding the lock is ordered: exact environment tuple; exact `EnvironmentEntry` elements; ownership; command present; command known; command equals probe ID; complete definition equality; provider kind/extension; CMD compatibility; and, for subprocess only, canonical environment validation. Configuration failures consume zero clocks, UUIDs and executor calls. Their exact messages are those in the design spec.
+
+For subprocess, environment names must be from `WINDOWS_PROBE_ENVIRONMENT`, exactly canonical, case-insensitively unique and in allowlist order before constructing a fresh dict. Presence and CMD version only validate structural tuple/entries. Never merge `os.environ`.
+
+Pin provider behavior: `EXECUTABLE` rejects `.cmd/.bat`; `CMD_WRAPPER` accepts only `.cmd`; presence returns `PASS` without subprocess; CMD version returns `UNSUPPORTED/VERSION_UNAVAILABLE`; CMD smoke fails configuration. Task 18/internal probes are rejected as not owned.
+
+Pin exact argv:
+
+- Python version `(path, "--version")`.
+- Python smoke `(path, "-I", "-c", "import sys; print(sys.version_info.major); print('ORCHESTRATOR_PROBE_OK')")`.
+- Git, Node, npm, VS Code and Docker version `(path, "--version")`.
+- PowerShell `(path, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "$PSVersionTable.PSVersion.ToString()")`.
+
+Pin the exact anchored regexes, stdout/stderr line counts and source order from the design spec. A nonzero or negative returncode is `FAIL/PROBE_EXECUTION_FAILED` and never reaches parsing. Successful malformed output is `FAIL/INVALID_OUTPUT`.
+
+Pin exception mapping: missing → `ERROR/EXECUTABLE_NOT_FOUND`; permission → `ERROR/PERMISSION_DENIED`; timeout → `TIMEOUT/TIMEOUT`; bounded overflow → `ERROR/OUTPUT_LIMIT_EXCEEDED`; unexpected `Exception` → `ERROR/PROBE_EXECUTION_FAILED`; re-raise `ProbeExecutionError`; never catch `BaseException`.
+
+Pin the exact digest framing, UTF-8 replacement decoding, fixed diagnostics, 512-character excerpt, evidence/provenance, two clocks plus one UUID, backward-clock failure, raw-output lifetime and complete per-runner serialization.
+
+- [ ] **Phase C, Step 2: Run RED, implement SafeProbeRunner, verify, and commit**
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest tests\infrastructure\operational\test_probe_runner.py tests\infrastructure\discovery\test_runner.py -q -p no:cacheprovider
-.\.venv\Scripts\python.exe -m pytest -q -m "not postgres_integration" -p no:cacheprovider
+.\.venv\Scripts\python.exe -m pytest tests\infrastructure\operational\test_probe_runner.py -v -p no:cacheprovider --basetemp=.pytest_cache\temp\task17-runner-red
+```
+
+Implement only `SafeProbeRunner`, its private immutable definition allowlist, fixed parsers and private helpers.
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\infrastructure\operational\test_probe_runner.py tests\operational\contracts\test_providers.py tests\operational\test_profiles.py tests\operational\test_probe_environment.py tests\operational\contracts -q -p no:cacheprovider --basetemp=.pytest_cache\temp\task17-runner-green
 git diff --check
-```
-
-- [ ] **Step 5: Commit**
-
-```powershell
 git add src/orchestrator/infrastructure/operational/probes.py tests/infrastructure/operational/test_probe_runner.py
 git diff --cached --check
-.\.venv\Scripts\python.exe -m pytest tests\infrastructure\operational\test_probe_runner.py tests\infrastructure\discovery\test_runner.py -q -p no:cacheprovider
-git commit -m "feat: run approved qualification probes safely"
+git commit -m "feat: add safe probe runner"
 ```
+
+Phase D must start at that exact commit.
+
+- [ ] **Phase D: Verify closure without modifying or committing files**
+
+Run the complete Task-17 suite, Task-15/16 regressions and the full non-PostgreSQL suite with fresh worktree-local basetemps. Statically verify absence of `shell=True`, `cmd.exe /c`, COMSPEC wrapping, `os.environ` inheritance, dynamic `eval`/`exec`, dynamic command construction and unbounded `communicate()` capture.
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\operational\contracts\test_providers.py tests\infrastructure\operational\test_probe_runner.py tests\operational\test_profiles.py tests\operational\test_probe_environment.py -q -p no:cacheprovider --basetemp=.pytest_cache\temp\task17-final-focused
+.\.venv\Scripts\python.exe -m pytest -q -m "not postgres_integration" -p no:cacheprovider --basetemp=.pytest_cache\temp\task17-final-full
+git diff --check
+git status --porcelain --untracked-files=all
+```
+
+Expected: all pass, tree clean, no Phase-D commit, Task 18 still not started.
 
 ### Task 18: Local Storage Self-Cleaning Probe
 

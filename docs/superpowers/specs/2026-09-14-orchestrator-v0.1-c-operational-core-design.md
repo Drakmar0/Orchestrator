@@ -651,7 +651,7 @@ La matriz inicial contiene exactamente estos dieciocho probes. Los valores de po
 
 `runtime.python.runtime_smoke` es fijo, predefinido y allowlisted; sólo prueba ejecución local no destructiva del intérprete y nunca acepta código o comandos generados dinámicamente. `os.windows.local_observation` puede usar observación o API aprobada sin subprocess. `container.docker.cli_version` comprueba únicamente el CLI con semántica equivalente a `docker --version`: no requiere daemon, conexión a Docker Engine, Docker Desktop activo ni Docker como requisito global de READY.
 
-`ProfileCatalog` posee definiciones declarativas, IDs de dependencias, thresholds y constraints. `QualificationEngine` posee evaluación de dependencia qualified/fresh/same-Worker, sequencing y decisiones. `ProbeRunner` posee allowlist, ejecución con `shell=False`, timeout, output bounding y cleanup de mutación efímera. El catálogo nunca ejecuta probes.
+`ProfileCatalog` posee definiciones declarativas, IDs de dependencias, thresholds y constraints. `QualificationEngine` posee evaluación de dependencia qualified/fresh/same-Worker, sequencing y decisiones. `SafeProbeRunner` posee la allowlist y ejecución read-only con `shell=False`, timeout y output bounding; el adapter de Task 18 posee exclusivamente la mutación efímera y su cleanup. El catálogo nunca ejecuta probes.
 
 Los límites iniciales viven en profiles/policies, no en engines ni runners:
 
@@ -664,19 +664,114 @@ Los límites iniciales viven en profiles/policies, no en engines ni runners:
 
 ### SafeProbeRunner
 
-El runner está separado del registry y aplica:
+Task 17 separa el handle de provider, la frontera concreta de subprocess y la construcción de resultados. No descubre providers, no reconstruye paths desde `provider_reference`, no evalúa qualification y no ejecuta probes internos, de recursos o de mutación. Un `command_id` identifica una acción para su executor propietario; no concede por sí solo propiedad a `SafeProbeRunner`.
 
-- allowlist por `command_id`;
-- argumentos como secuencia, nunca texto de shell arbitrario;
-- `shell=False`, sin elevación y sin fallback automático a `cmd.exe /c`;
-- timeout obligatorio: 5 seconds para todos los command probes del catálogo inicial; Task 15 no define capability, profile, probe ni excepción de timeout para PostgreSQL;
-- captura cruda acotada a `max_output_bytes=4096` antes de decoding;
-- extracto diagnóstico separado, sanitizado y acotado a 512 characters;
-- working directory controlado;
-- environment construido por policy;
-- una invocación de probe a la vez por runner.
+`src/orchestrator/operational/contracts/providers.py` expone exactamente `ProviderKind` y `ProviderHandle`:
 
-V0.1-C no afirma un límite de child processes impuesto por el sistema operativo. Prefiere paths absolutos resueltos por discovery.
+```python
+class ProviderKind(StrEnum):
+    EXECUTABLE = "executable"
+    CMD_WRAPPER = "cmd_wrapper"
+
+
+@dataclass(frozen=True, slots=True)
+class ProviderHandle:
+    worker_id: UUID
+    provider_reference: str
+    executable_path: Path
+    provider_kind: ProviderKind
+```
+
+`ProviderHandle` exige `type(worker_id) is UUID`, `type(provider_reference) is str`, referencia no vacía, `isinstance(executable_path, Path)`, path absoluto sin un componente literal `..`, y `type(provider_kind) is ProviderKind`. Los mensajes exactos son `provider worker_id must be UUID`, `provider_reference must be str`, `provider_reference must be non-empty`, `provider executable_path must be Path`, `provider executable_path must be absolute`, `provider executable_path must not contain parent traversal` y `provider_kind must be ProviderKind`. Su construcción no recorta referencias, normaliza paths, resuelve symlinks ni consulta el filesystem.
+
+La extensión se compara case-insensitively. `EXECUTABLE` acepta cualquier suffix salvo `.cmd` y `.bat`; `CMD_WRAPPER` acepta sólo `.cmd`. Toda combinación incoherente falla antes de clock, UUID o ejecución con `ProbeConfigurationError("provider kind does not match executable extension")`. Los wrappers `.bat` quedan fuera de V0.1-C.
+
+`src/orchestrator/infrastructure/operational/probes.py` expone exactamente `SubprocessExecutor`, `SubprocessResult`, `BoundedSubprocessExecutor`, `ProbeOutputLimitExceeded`, `ProbeExecutionError` y `SafeProbeRunner`. Su API de runner es:
+
+```python
+class SafeProbeRunner:
+    def __init__(
+        self,
+        executor: SubprocessExecutor,
+        clock: Callable[[], datetime],
+        uuid_factory: Callable[[], UUID],
+    ) -> None: ...
+
+    def run(
+        self,
+        definition: ProbeDefinition,
+        provider: ProviderHandle,
+        environment: tuple[EnvironmentEntry, ...],
+    ) -> ProbeResult: ...
+```
+
+Las tres dependencias carecen de default. Cada instancia crea exactamente un `threading.Lock`, no un `RLock`; el lock no se inyecta y no existen registries dinámicos de comandos o parsers. Dos runners pueden ejecutar concurrentemente, pero cada runner serializa desde la validación estructural hasta el resultado completo o la salida por excepción.
+
+El runner posee una allowlist privada, estática e inmutable con la forma completa de los quince probes siguientes. Todos fijan `timeout_seconds=5`, `max_output_bytes=4096`, `working_directory_policy="NO_WORKDIR"` y `environment_policy="SANITIZED_MINIMAL"`:
+
+| Probe ID | capability_id | ProbeType | ProbeSafetyClass |
+|---|---|---|---|
+| `runtime.python.presence` | `runtime.python` | `PRESENCE` | `SAFE_READ_ONLY` |
+| `runtime.python.version` | `runtime.python` | `VERSION` | `SAFE_READ_ONLY` |
+| `runtime.python.runtime_smoke` | `runtime.python` | `READ_ONLY_OPERATION` | `SAFE_READ_ONLY` |
+| `vcs.git.presence` | `vcs.git` | `PRESENCE` | `SAFE_READ_ONLY` |
+| `vcs.git.version` | `vcs.git` | `VERSION` | `SAFE_READ_ONLY` |
+| `shell.powershell.presence` | `shell.powershell` | `PRESENCE` | `SAFE_READ_ONLY` |
+| `shell.powershell.version` | `shell.powershell` | `VERSION` | `SAFE_READ_ONLY` |
+| `runtime.node.presence` | `runtime.node` | `PRESENCE` | `SAFE_READ_ONLY` |
+| `runtime.node.version` | `runtime.node` | `VERSION` | `SAFE_READ_ONLY` |
+| `runtime.npm.presence` | `runtime.npm` | `PRESENCE` | `SAFE_READ_ONLY` |
+| `runtime.npm.version` | `runtime.npm` | `VERSION` | `SAFE_READ_ONLY` |
+| `editor.vscode.presence` | `editor.vscode` | `PRESENCE` | `SAFE_READ_ONLY` |
+| `editor.vscode.version` | `editor.vscode` | `VERSION` | `SAFE_READ_ONLY` |
+| `container.docker.presence` | `container.docker` | `PRESENCE` | `SAFE_READ_ONLY` |
+| `container.docker.cli_version` | `container.docker` | `VERSION` | `SAFE_READ_ONLY` |
+
+En cada entrada `command_id == probe_id`. Antes de clock, UUID o executor, el runner exige igualdad exacta de los nueve campos de `ProbeDefinition`. La precedencia es: container de environment exactamente `tuple`; cada elemento exactamente `EnvironmentEntry`; ownership; `command_id` presente; ID conocido; igualdad `command_id/probe_id`; forma completa allowlisted; coherencia del provider; compatibilidad CMD; y, sólo para subprocess, environment seguro. Los mensajes son `probe environment must be tuple`, `probe environment entry must be EnvironmentEntry`, `probe is not owned by safe probe runner: <probe_id>`, `safe probe runner command_id is required: <probe_id>`, `unknown safe probe command_id: <command_id>`, `safe probe command_id mismatch: <probe_id>`, `safe probe definition mismatch: <probe_id>` y `safe probe command does not support CMD provider: <probe_id>`.
+
+Presence y version sobre un `.cmd` válido no consumen un environment de subprocess: validan sólo la forma estructural del tuple. Un probe con subprocess exige nombres contenidos en `WINDOWS_PROBE_ENVIRONMENT`, escritura canónica, unicidad case-insensitive y orden de esa allowlist. Falla con `probe environment variable not allowed: <CANONICAL_NAME>`, `probe environment variable name is not canonical: <ORIGINAL_NAME>`, `duplicate probe environment variable: <CANONICAL_NAME>` o `probe environment variables are not in canonical order`. Sólo después crea un `dict[str, str]` fresco; nunca lo mezcla con `os.environ`, lo cachea o lo expone.
+
+Presence devuelve `PASS`, `failure_code=None`, `normalized_value=provider_reference`, sin digest ni subprocess, para `EXECUTABLE` y `CMD_WRAPPER`. Un `CMD_WRAPPER` válido devuelve `UNSUPPORTED/VERSION_UNAVAILABLE` para version, con diagnóstico fijo `provider wrapper version cannot be queried safely`; nunca usa `cmd.exe /c`, `COMSPEC` o `shell=True`. Un CMD para Python smoke falla por configuración antes de clocks.
+
+Los únicos argv ejecutables son:
+
+| Probe | argv después del path absoluto del provider |
+|---|---|
+| Python version | `("--version",)` |
+| Python smoke | `("-I", "-c", "import sys; print(sys.version_info.major); print('ORCHESTRATOR_PROBE_OK')")` |
+| Git version | `("--version",)` |
+| PowerShell version | `("-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "$PSVersionTable.PSVersion.ToString()")` |
+| Node version | `("--version",)` |
+| npm version | `("--version",)` |
+| VS Code version | `("--version",)` |
+| Docker CLI version | `("--version",)` |
+
+`SubprocessResult` es `@dataclass(frozen=True, slots=True)` con `returncode: int`, `stdout: bytes` y `stderr: bytes`; usa comprobaciones `type(...) is ...`, por lo que rechaza `bool`, `bytearray` y `memoryview` con mensajes exactos. El runner exige `type(result) is SubprocessResult`; un mock, proxy o subclass produce `ProbeExecutionError("subprocess executor returned invalid result")`.
+
+`SubprocessExecutor.run` recibe sólo kwargs `argv`, `cwd`, `env`, `timeout_seconds` y `max_output_bytes`. `BoundedSubprocessExecutor` recibe `popen_factory=subprocess.Popen` y `monotonic=time.monotonic`; fija chunks de 4096 bytes, poll de 0.01 seconds y grace de terminación de 0.5 seconds. `timeout_seconds <= 0` y `max_output_bytes <= 0` producen respectivamente `ValueError("timeout_seconds must be greater than zero")` y `ValueError("max_output_bytes must be greater than zero")`. Lanza con sequence argv, `shell=False`, `stdin=DEVNULL`, pipes binarias, `cwd=None` y el mapping mínimo. Dos reader threads drenan stdout/stderr simultáneamente. El collector sincronizado nunca retiene más que el máximo combinado; exactamente `max_output_bytes` está permitido, el primer chunk que lo excedería se descarta y el payload transitorio queda acotado a `max_output_bytes + 8192` bytes, sin contar overhead de objetos.
+
+Los readers capturan sólo `Exception` y señalizan al thread principal. El monitor usa `monotonic()`, deadline `start + timeout_seconds` y poll de 0.01 seconds. La precedencia en una misma iteración es output limit, reader failure, timeout y completion. En cualquiera de las tres primeras vías el executor hace `terminate`, `wait(timeout=0.5)`, `kill` si sigue vivo, `wait()` final, une ambos readers y cierra stdout/stderr. La completion normal también espera, une readers y cierra ambos pipes. Output limit levanta `ProbeOutputLimitExceeded("probe output limit exceeded")`; reader failure descarta todo output y levanta `ProbeExecutionError("subprocess output capture failed")`; timeout crea un `subprocess.TimeoutExpired(cmd="safe-probe", timeout=timeout_seconds, output=None, stderr=None)`. Fallos de cleanup preservan el error primario; sin error primario se convierten en `ProbeExecutionError("subprocess cleanup failed")`. Pipes ausentes producen `ProbeExecutionError("subprocess executor pipes unavailable")` después del cleanup exigido.
+
+El runner clasifica por tipo, nunca por texto: `FileNotFoundError` → `ERROR/EXECUTABLE_NOT_FOUND`; `PermissionError` → `ERROR/PERMISSION_DENIED`; `TimeoutExpired` → `TIMEOUT/TIMEOUT`; `ProbeOutputLimitExceeded` → `ERROR/OUTPUT_LIMIT_EXCEEDED`; otras `Exception` → `ERROR/PROBE_EXECUTION_FAILED`; `ProbeExecutionError` se propaga. No captura `BaseException`. También vuelve a comprobar defensivamente el límite y, si el executor devuelve exceso, levanta `ProbeExecutionError("subprocess executor violated output limit contract")` sin truncar, parsear ni producir evidence.
+
+El digest de output completo y acotado usa exactamente `b"stdout\0" + stdout + b"\0stderr\0" + stderr` y formato `sha256:<lowercase-hex>`. Sólo después se decodifica UTF-8 con `errors="replace"`. Un returncode distinto de cero, incluido uno negativo, se clasifica como `FAIL/PROBE_EXECUTION_FAILED` antes del parser y conserva digest. Los parsers usan líneas `splitlines()` recortadas individualmente:
+
+- Python: exactamente una línea no vacía entre stdout seguido de stderr, regex `^Python ([0-9]+(?:\.[0-9]+){1,3}(?:[A-Za-z0-9.+-]*)?)$`.
+- Git: stderr vacío y una línea stdout, regex `^git version ([0-9]+(?:\.[0-9A-Za-z-]+)+)$`.
+- PowerShell: stderr vacío y una línea stdout, regex `^([0-9]+(?:\.[0-9]+){1,3})$`.
+- Node: stderr vacío y una línea stdout, regex `^v([0-9]+(?:\.[0-9]+){1,3}(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)$`.
+- npm: stderr vacío y una línea stdout, regex `^([0-9]+(?:\.[0-9]+){1,3}(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)$`.
+- VS Code: stderr vacío, al menos una línea stdout y la primera con el regex de npm; las posteriores se ignoran.
+- Docker: stderr vacío y una línea stdout, regex `^Docker version ([0-9]+(?:\.[0-9]+){1,3}(?:[-+][0-9A-Za-z.-]+)?),(?:\s+.*)?$`.
+- Python smoke: stderr vacío y exactamente dos líneas stdout; la primera `^[0-9]+$` y la segunda `ORCHESTRATOR_PROBE_OK`.
+
+Un parser inválido devuelve `FAIL/INVALID_OUTPUT`. El diagnostic de una falla con output completo usa stderr no vacío o, en su defecto, stdout; sustituye CR/LF/TAB, colapsa whitespace y toma 512 caracteres. Los resultados sin output usan mensajes fijos y nunca exception text, path, argv, env, cwd, traceback, credenciales o DSN. PASS no contiene diagnostic. El digest existe para PASS por subprocess, returncode no cero e INVALID_OUTPUT; es `None` para presence, CMD unsupported y excepciones de ejecución.
+
+Tras toda validación, el orden es `started_at=clock()`, `probe_result_id=uuid_factory()`, resolución/ejecución/clasificación, `completed_at=clock()`, evidence y result. Todo resultado usa exactamente dos clocks y un UUID. Un clock regresivo levanta `ProbeExecutionError("probe clock moved backwards")`. Malformed result, límite defensivo o invariant failure posterior al executor no llaman el segundo clock ni construyen evidence.
+
+Cada resultado crea exactamente un `EvidenceEntry` con `source="safe_probe_runner"`, `key=probe_id`, el mismo normalized value, digest/diagnostic según la matriz, `observed_at=completed_at` y provenance `(ProvenanceEntry(key="source", value="orchestrator.safe_probe_runner"),)`. El runner no retiene output, `SubprocessResult`, mapping mutable ni historial.
+
+Task 17 rechaza `storage.local.self_cleaning_write`, `storage.local.resource_check` y `os.windows.local_observation` como no propios. Task 18 posee exclusivamente la mutación temporal, cwd efímero, verificación y cleanup de `storage.local.self_cleaning_write`. V0.1-C no afirma un límite de child processes impuesto por el sistema operativo.
 
 ### Minimal probe environment policy
 
