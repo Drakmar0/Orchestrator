@@ -288,5 +288,3 @@ def test_construction_preserves_path_without_normalization() -> None:
     assert handle.executable_path == path
     assert handle.executable_path.parts == path.parts
     assert str(handle.executable_path) == str(path)
-
-
