@@ -12,7 +12,17 @@ from datetime import datetime
 from enum import StrEnum
 from uuid import UUID
 
-from sqlalchemy import CheckConstraint, DateTime, Enum, ForeignKey, JSON, String, Uuid
+from sqlalchemy import (
+    CheckConstraint,
+    Column,
+    DateTime,
+    Enum,
+    ForeignKey,
+    JSON,
+    String,
+    Table,
+    Uuid,
+)
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from orchestrator.contracts.system import SystemState
@@ -293,6 +303,17 @@ class ReadyTransitionRecordRow(Base):
     )
     revision: Mapped[int] = mapped_column()
     provenance: Mapped[list] = mapped_column(JSON)
+
+
+HEALTHCHECK_SCHEMA = "orchestrator_healthcheck"
+
+integrity_sentinels = Table(
+    "integrity_sentinels",
+    Base.metadata,
+    Column("sentinel_id", Uuid, primary_key=True, nullable=False),
+    Column("sentinel_value", Uuid, nullable=False),
+    schema=HEALTHCHECK_SCHEMA,
+)
 
 
 class OperationalAuditRecordRow(Base):

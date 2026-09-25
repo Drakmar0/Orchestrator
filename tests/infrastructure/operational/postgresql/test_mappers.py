@@ -511,6 +511,7 @@ EXPECTED_ROW_TABLES = {
     "ready_gate_decisions",
     "ready_transition_records",
     "operational_audit_records",
+    "orchestrator_healthcheck.integrity_sentinels",
 }
 
 

@@ -40,6 +40,10 @@ MIGRATION_PATH = MIGRATIONS_DIR / "versions" / "0001_v01c_operational_core.py"
 READINESS_LOCK_MIGRATION_PATH = (
     MIGRATIONS_DIR / "versions" / "0002_v01c_readiness_claim_locks.py"
 )
+HEALTHCHECK_MIGRATION_PATH = (
+    MIGRATIONS_DIR / "versions" / "0003_v01c_operational_healthcheck.py"
+)
+
 SRC_DIR = ROOT / "src" / "orchestrator"
 
 EXPECTED_OPERATIONAL_TABLES = {
@@ -157,6 +161,10 @@ class _OpRecorder:
     def drop_index(self, *args: object, **kwargs: object) -> None:
         self.calls.append(("drop_index", args, kwargs))
 
+    def execute(self, *args: object, **kwargs: object) -> None:
+        self.calls.append(("execute", args, kwargs))
+
+
 
 def _load_migration_module():
     """Import the revision file; ``None`` only while the file is absent."""
@@ -191,15 +199,21 @@ def _record_ops(
 def _rebuild_tables(
     calls: list[tuple[str, tuple[object, ...], dict[str, object]]],
 ) -> dict[str, Table]:
-    """Re-bind every ``create_table`` argument set into one in-memory schema."""
+    """Re-bind every ``create_table`` argument set into one in-memory schema.
+
+    Schema-qualified creations land under their ``schema.name`` key so the
+    healthcheck relation keeps its exact qualified identity.
+    """
     metadata = MetaData()
     tables: dict[str, Table] = {}
-    for kind, args, _kwargs in calls:
+    for kind, args, kwargs in calls:
         if kind != "create_table":
             continue
         name = str(args[0])
-        assert name not in tables
-        tables[name] = Table(name, metadata, *args[1:])
+        schema = kwargs.get("schema")
+        full_name = f"{schema}.{name}" if schema else name
+        assert full_name not in tables
+        tables[full_name] = Table(name, metadata, *args[1:], schema=schema)
     return tables
 
 
@@ -321,6 +335,27 @@ def _json_columns(table: Table) -> set[str]:
 
 
 
+def _executed_statements(calls) -> list[str]:
+    return [str(args[0]) for kind, args, _ in calls if kind == "execute"]
+
+
+def _created_table_schemas(calls) -> list[str]:
+    return [
+        str(kwargs.get("schema"))
+        for kind, _args, kwargs in calls
+        if kind == "create_table" and kwargs.get("schema")
+    ]
+
+
+def _dropped_table_schemas(calls) -> list[str]:
+    return [
+        str(kwargs.get("schema"))
+        for kind, _args, kwargs in calls
+        if kind == "drop_table" and kwargs.get("schema")
+    ]
+
+
+
 
 def _enum_classes(table: Table) -> dict[str, object]:
     return {
@@ -364,6 +399,74 @@ def test_forward_readiness_lock_revision_creates_and_drops_only_the_key_table() 
     assert _column_specs(migrated) == _column_specs(model)
     assert _primary_key(migrated) == _primary_key(model)
 
+def test_healthcheck_model_is_an_unmapped_core_table_with_two_uuid_columns() -> None:
+    table = Base.metadata.tables.get("orchestrator_healthcheck.integrity_sentinels")
+    assert table is not None
+    assert table.schema == "orchestrator_healthcheck"
+    assert table.name == "integrity_sentinels"
+    assert tuple(table.columns.keys()) == ("sentinel_id", "sentinel_value")
+    assert _primary_key(table) == ("sentinel_id",)
+    assert all(not column.nullable for column in table.columns)
+    assert all(
+        column.type.compile(dialect=_PG_DIALECT) == "UUID"
+        for column in table.columns
+    )
+    assert _foreign_keys(table) == set()
+    assert _checks(table) == set()
+    assert _unique_constraints(table) == set()
+    assert table.indexes == set()
+    assert _json_columns(table) == set()
+    assert _enum_classes(table) == {}
+    assert table not in {mapper.local_table for mapper in Base.registry.mappers}
+
+
+def test_forward_healthcheck_revision_creates_schema_then_table() -> None:
+    assert HEALTHCHECK_MIGRATION_PATH.exists()
+    spec = importlib.util.spec_from_file_location(
+        "v01c_operational_healthcheck_revision", HEALTHCHECK_MIGRATION_PATH
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module.revision == "0003_v01c_operational_healthcheck"
+    assert module.down_revision == "0002_v01c_readiness_claim_locks"
+    assert module.branch_labels is None
+    assert module.depends_on is None
+
+    upgrade = _record_ops(module, "upgrade")
+    downgrade = _record_ops(module, "downgrade")
+    kinds = [kind for kind, _args, _kwargs in upgrade]
+    assert kinds == ["execute", "create_table"]
+    assert _executed_statements(upgrade) == ["CREATE SCHEMA orchestrator_healthcheck"]
+    # Schema creation lands before the table creation.
+    assert upgrade[0][0] == "execute"
+    assert upgrade[1][0] == "create_table"
+    assert _created_tables(upgrade) == ["integrity_sentinels"]
+    assert _created_table_schemas(upgrade) == ["orchestrator_healthcheck"]
+
+    downgrade_kinds = [kind for kind, _args, _kwargs in downgrade]
+    assert downgrade_kinds == ["drop_table", "execute"]
+    assert _dropped_tables(downgrade) == ["integrity_sentinels"]
+    assert _dropped_table_schemas(downgrade) == ["orchestrator_healthcheck"]
+    assert _executed_statements(downgrade) == ["DROP SCHEMA orchestrator_healthcheck"]
+    assert len(upgrade) == len(downgrade) == 2
+
+    migrated = _rebuild_tables(upgrade)["orchestrator_healthcheck.integrity_sentinels"]
+    assert migrated.schema == "orchestrator_healthcheck"
+    assert migrated.name == "integrity_sentinels"
+    model = Base.metadata.tables["orchestrator_healthcheck.integrity_sentinels"]
+    assert set(migrated.columns.keys()) == {"sentinel_id", "sentinel_value"}
+    assert _column_specs(migrated) == _column_specs(model)
+    assert _primary_key(migrated) == ("sentinel_id",) == _primary_key(model)
+    assert _foreign_keys(migrated) == set()
+    assert _checks(migrated) == set()
+    assert _unique_constraints(migrated) == set()
+    assert migrated.indexes == set()
+    for text in (*_executed_statements(upgrade), *_executed_statements(downgrade)):
+        assert "GRANT" not in text.upper()
+
+
+
 
 def test_all_authorized_alembic_files_exist() -> None:
     missing = [
@@ -371,6 +474,7 @@ def test_all_authorized_alembic_files_exist() -> None:
         for path in (
             ALEMBIC_INI_PATH, ENV_PATH, MAKO_PATH,
             MIGRATION_PATH, READINESS_LOCK_MIGRATION_PATH,
+            HEALTHCHECK_MIGRATION_PATH,
         )
         if not path.exists()
     ]
@@ -382,7 +486,8 @@ def test_initial_revision_and_model_metadata_cover_same_tables() -> None:
     assert module is not None
     assert module.revision == "0001_v01c_operational_core"
     assert set(Base.metadata.tables) == EXPECTED_OPERATIONAL_TABLES | {
-        "readiness_claim_locks"
+        "readiness_claim_locks",
+        "orchestrator_healthcheck.integrity_sentinels",
     }
 
 
@@ -390,8 +495,8 @@ def test_alembic_script_directory_head_is_the_exact_revision() -> None:
     config = Config()
     config.set_main_option("script_location", str(MIGRATIONS_DIR))
     script = ScriptDirectory.from_config(config)
-    assert len(list(script.walk_revisions())) == 2
-    assert script.get_current_head() == "0002_v01c_readiness_claim_locks"
+    assert len(list(script.walk_revisions())) == 3
+    assert script.get_current_head() == "0003_v01c_operational_healthcheck"
 
 
 def test_down_revision_is_none() -> None:
@@ -404,7 +509,8 @@ def test_migration_tables_and_columns_match_model_metadata() -> None:
     data = _require_capture()
     assert set(data.tables) == EXPECTED_OPERATIONAL_TABLES
     assert set(Base.metadata.tables) == EXPECTED_OPERATIONAL_TABLES | {
-        "readiness_claim_locks"
+        "readiness_claim_locks",
+        "orchestrator_healthcheck.integrity_sentinels",
     }
     for name in EXPECTED_OPERATIONAL_TABLES:
         assert _column_specs(data.tables[name]) == _column_specs(Base.metadata.tables[name]), (
