@@ -209,6 +209,18 @@ def observed_record() -> CapabilityRecord:
     )
 
 
+def pending_record(*, revision: int = 8) -> CapabilityRecord:
+    return qualified_record(revision=revision).model_copy(
+        update={
+            "status": CapabilityRecordStatus.QUALIFICATION_PENDING,
+            "qualified_at": None,
+            "valid_until": None,
+            "qualification_profile_version": None,
+            "failure_code": None,
+        },
+    )
+
+
 def revoked_record() -> CapabilityRecord:
     return qualified_record().model_copy(
         update={
@@ -750,6 +762,35 @@ def test_expired_claim_is_replaced_by_the_repository() -> None:
     assert len(abandoned) == 1
     assert abandoned[0].status is QualificationRunStatus.ABANDONED
     assert abandoned[0].qualification_run_id == PREVIOUS_RUN_ID
+    assert factory.commits == 1
+
+
+def test_expired_claim_replacement_preserves_an_already_pending_capability() -> None:
+    current = pending_record()
+    engine, factory, _, _ = _build(record=current)
+    previous = _live_run(
+        lease_expires_at=STARTED_AT - timedelta(seconds=1),
+    )
+    factory.qualification_active[PREVIOUS_RUN_ID] = previous
+
+    run = engine.start(python_key(), PROFILE_VERSION)
+
+    assert run.qualification_run_id == RUN_ID
+    assert run.status is QualificationRunStatus.CLAIMED
+    abandoned = factory.created[0].qualifications.abandoned
+    assert len(abandoned) == 1
+    assert abandoned[0].qualification_run_id == PREVIOUS_RUN_ID
+    assert abandoned[0].status is QualificationRunStatus.ABANDONED
+    assert abandoned[0].completed_at == STARTED_AT
+    assert factory.put_calls == []
+    assert factory.capability_durable[python_key()] == current
+    assert factory.capability_durable[python_key()].revision == current.revision
+    assert factory.logs == [
+        "enter",
+        "capabilities.require",
+        "qualifications.claim",
+        "commit",
+    ]
     assert factory.commits == 1
 
 

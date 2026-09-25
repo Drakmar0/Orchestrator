@@ -116,9 +116,10 @@ class QualificationEngine:
                 started_at,
                 started_at + _LEASE_DURATION,
             )
-            uow.capabilities.put(
-                _pending(current),
-                expected_revision=current.revision,
-            )
+            if current.status is not CapabilityRecordStatus.QUALIFICATION_PENDING:
+                uow.capabilities.put(
+                    _pending(current),
+                    expected_revision=current.revision,
+                )
             uow.commit()
             return run
