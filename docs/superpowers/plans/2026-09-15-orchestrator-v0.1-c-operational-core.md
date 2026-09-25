@@ -1934,77 +1934,189 @@ git diff --cached --check
 git commit -m "feat: claim capability qualification runs"
 ```
 
-### Task 22: Probe Execution, Qualification Completion, and Abandonment
+### Task 22: Qualification Execution Lifecycle
 
-**Files:**
+Task 22 keeps `QualificationEngine.start(...)` as the Task-21 claim owner and adds a separate `QualificationExecutor.execute(run_id)`. The durable run remains `CLAIMED` throughout external execution. Normal results terminalize `CLAIMED -> COMPLETED`; an unexpected internal execution exception terminalizes owned/live `CLAIMED -> FAILED`; a later atomic `claim()` replacement alone performs `CLAIMED -> ABANDONED`. Task 22 never persists `RUNNING` and introduces no reconciler, renewal, heartbeat, reclaim, generic status setter or standalone abandonment.
+
+**Final file ownership:**
+
+- Modify: `src/orchestrator/operational/ports/persistence.py`
+- Modify: `src/orchestrator/infrastructure/operational/postgresql/repositories.py`
+- Modify: `tests/operational/test_ports.py`
+- Modify: `tests/infrastructure/operational/postgresql/test_repositories_unit.py`
 - Modify: `src/orchestrator/operational/qualification_engine.py`
-- Create: `src/orchestrator/operational/qualification_reconciler.py`
-- Create: `tests/operational/test_qualification_completion.py`
-- Create: `tests/operational/test_qualification_reconciler.py`
+- Modify: `tests/operational/test_qualification_claim.py`
+- Create: `src/orchestrator/operational/ports/qualification_execution.py`
+- Create: `tests/operational/test_qualification_execution_ports.py`
+- Create: `src/orchestrator/infrastructure/operational/qualification_dispatch.py`
+- Create: `tests/infrastructure/operational/test_qualification_dispatch.py`
+- Create: `src/orchestrator/operational/qualification_execution.py`
+- Create: `tests/operational/test_qualification_execution.py`
 
-**Interfaces:**
-- Consumes: claimed run, profile probes, `ProbeRunner`, policy, UoW, ID/clock factories.
-- Produces: `execute(run_id) -> CapabilityAssessment`, terminal run persistence, and expired-run reconciliation.
+Task 22 must not create `qualification_reconciler.py` or `test_qualification_reconciler.py`.
 
-- [ ] **Step 1: Write no-long-transaction and lost-lease RED tests**
+#### Phase A — persistence lifecycle
 
-```python
-def test_probes_run_after_claim_transaction_closed() -> None:
-    engine.execute(RUN_ID)
-    assert runner.invocations
-    assert all(not uow.is_open_during_probe for uow in uows)
-
-
-def test_lost_lease_cannot_persist_results_or_assessment() -> None:
-    uow.qualifications.claim_owner = OTHER_RUN_ID
-    with pytest.raises(ClaimLostError):
-        engine.execute(RUN_ID)
-    assert uow.qualifications.results == ()
-    assert uow.qualifications.assessments == ()
-```
-
-Test one-at-a-time ordering, completion within the fixed lease, refusal of late results after expiry or replacement, completed run with degraded assessment, internal failure to `FAILED`, persistence outage leaving an expirable claim, and reconciler `ABANDONED` behavior.
-
-- [ ] **Step 2: Run RED**
-
-```powershell
-.\.venv\Scripts\python.exe -m pytest tests\operational\test_qualification_completion.py tests\operational\test_qualification_reconciler.py -v -p no:cacheprovider
-```
-
-Expected: execute/reconcile behavior is missing.
-
-- [ ] **Step 3: Implement staged execution and final UoW**
+Extend `QualificationRepository` with exactly:
 
 ```python
-results = tuple(self._runner.run(probe, provider, environment) for probe in ordered_probes)
-decision = self._policy.evaluate(profile, results, current)
-with self._uow_factory() as uow:
-    run = uow.qualifications.require_owned_live_run_for_update(run_id, self._utc_clock())
-    uow.qualifications.add_results(results)
-    uow.qualifications.add_assessment(build_assessment(run, decision, results))
-    uow.capabilities.put(apply_decision(current, decision), expected_revision=current.revision)
-    uow.qualifications.complete(run, results)
-    uow.commit()
+def require(self, run_id: UUID) -> QualificationRun: ...
+
+def fail(
+    self,
+    run: QualificationRun,
+    completed_at: datetime,
+) -> QualificationRun: ...
 ```
 
-The reconciler acquires expired rows, marks them `ABANDONED`, and moves orphaned pending records to `OBSERVED` or the latest factual observation under expected revision.
+`require()` is read-only and non-locking: no `FOR UPDATE`, mutation, status change or lease change. Missing records use the existing sanitized `OperationalPersistenceError` require convention.
 
-- [ ] **Step 4: Run GREEN and full qualification tests**
+`fail()` is called only after `require_owned_live_run_for_update(run_id, now)` in the same UoW. It accepts only `CLAIMED` or `RUNNING`, writes `FAILED` with the exact `completed_at`, advances revision once, preserves immutable identity/profile/lease fields and never commits, retries, renews, replaces or abandons. Terminal states are rejected. `complete()` must support an owned/live `CLAIMED -> COMPLETED` terminalization without requiring `RUNNING`.
 
-```powershell
-.\.venv\Scripts\python.exe -m pytest tests\operational\test_qualification_claim.py tests\operational\test_qualification_completion.py tests\operational\test_qualification_reconciler.py tests\operational\test_qualification_policy.py -q -p no:cacheprovider
-.\.venv\Scripts\python.exe -m pytest -q -m "not postgres_integration" -p no:cacheprovider
-git diff --check
+RED must prove:
+
+- exact signatures and final repository surface;
+- `require()` emits no `FOR UPDATE`, mutation or lease extension;
+- `require_owned_live_run_for_update()` still locks;
+- `fail()` supports `CLAIMED -> FAILED` and `RUNNING -> FAILED`;
+- terminal sources cannot fail again;
+- exact completion timestamp and unchanged lease;
+- no internal commit;
+- rollback preserves the prior durable run;
+- no `start_execution`, `mark_running`, `abandon`, `renew`, `heartbeat`, `reclaim` or generic status update.
+
+Run focused RED/GREEN, repository regression and the full non-PostgreSQL suite, then commit:
+
+```text
+feat: extend qualification persistence lifecycle
 ```
 
-- [ ] **Step 5: Commit**
+#### Phase B — required Task-21 replacement recovery
 
-```powershell
-git add src/orchestrator/operational/qualification_engine.py src/orchestrator/operational/qualification_reconciler.py tests/operational/test_qualification_completion.py tests/operational/test_qualification_reconciler.py
-git diff --cached --check
-.\.venv\Scripts\python.exe -m pytest tests\operational\test_qualification_claim.py tests\operational\test_qualification_completion.py tests\operational\test_qualification_reconciler.py tests\operational\test_qualification_policy.py -q -p no:cacheprovider
-git commit -m "feat: complete recoverable qualification runs"
+The current `start()` always calls `capabilities.put(_pending(current))`. Correct only the already-pending replacement case:
+
+- successful expired-claim replacement while current status is `QUALIFICATION_PENDING`;
+- preserve the existing pending record;
+- no capability `put()`;
+- no capability revision increment;
+- no `PENDING -> OBSERVED -> PENDING`;
+- preserve the exact `QualificationEngine` constructor and every unrelated Task-21 behavior.
+
+Only these files may change in Phase B:
+
+- `src/orchestrator/operational/qualification_engine.py`
+- `tests/operational/test_qualification_claim.py`
+
+RED must prove the prior run becomes `ABANDONED` only inside replacement `claim()`, the new run is `CLAIMED`, the pending record is unchanged, and no qualification reconciler or runtime reconcile call exists. Commit:
+
+```text
+fix: preserve pending capability on replacement claim
 ```
+
+#### Phase C — execution ports and deterministic dispatcher
+
+Introduce:
+
+```python
+class QualificationProbeDispatcher(Protocol):
+    def run(
+        self,
+        *,
+        run: QualificationRun,
+        definition: ProbeDefinition,
+    ) -> ProbeResult: ...
+
+
+class ProbeExecutionContextProvider(Protocol):
+    def require_provider(
+        self,
+        *,
+        worker_id: UUID,
+        provider_reference: str,
+    ) -> ProviderHandle: ...
+
+    def environment(
+        self,
+        *,
+        worker_id: UUID,
+        policy: str,
+    ) -> tuple[EnvironmentEntry, ...]: ...
+```
+
+The concrete dispatcher has a fixed ownership matrix:
+
+- Task-17 approved safe-command probe IDs -> `SafeProbeRunner.run(definition, provider, environment)`;
+- `storage.local.resource_check` -> `LocalStorageProbe.resource_check()`;
+- `storage.local.self_cleaning_write` -> `LocalStorageProbe.self_cleaning_write()`;
+- `postgresql.integrity` -> `PostgreSQLIntegrityProbe.run(*, worker_id, provider_reference)`.
+
+Unknown IDs raise a sanitized `QualificationExecutionError` with no fallback. Internal probes never route through `SafeProbeRunner`. There is no `dict[str, Callable]`, arbitrary plugin or model-selected routing. `provider_reference` is lookup identity only; paths come from the resolved `ProviderHandle`. Environment comes from the context provider, and the executor never reads `os.environ`.
+
+RED must prove exact protocol signatures, fixed ownership, no universal SafeProbeRunner, unknown-ID failure, no path reconstruction, immutable environment delivery and retention of ProbeResult ID ownership by each concrete adapter. Commit:
+
+```text
+feat: add qualification probe dispatcher
+```
+
+#### Phase D — QualificationExecutor
+
+Implement:
+
+```python
+class QualificationExecutor:
+    def __init__(
+        self,
+        uow_factory: OperationalUnitOfWorkFactory,
+        catalog: ProfileCatalog,
+        dispatcher: QualificationProbeDispatcher,
+        utc_clock: Callable[[], datetime],
+        assessment_id_factory: Callable[[], UUID],
+    ) -> None: ...
+
+    def execute(self, run_id: UUID) -> CapabilityAssessment: ...
+```
+
+The executor has no run-ID or ProbeResult-ID factory. Its transaction boundaries are mandatory:
+
+1. initial short read UoW: `qualifications.require(run_id)`, resolve the exact durable profile version, load the current exact capability and same-worker dependency records, then close;
+2. outside every UoW: take one dependency snapshot time, evaluate dependencies and, when satisfied, dispatch probes sequentially;
+3. final short UoW: obtain one final clock value, reacquire with `require_owned_live_run_for_update`, lock the exact capability, revalidate run key/profile, add real results, add one assessment, complete or fail the run, update capability under its observed revision, and commit once.
+
+Dependencies are checked in declared order against the same worker, exact capability ID, `QUALIFIED` status and non-null `valid_until > dependency_check_time`. An absent, stale or unqualified dependency executes zero probes, persists zero ProbeResults, completes the run normally, and records `DEGRADED / QUALIFICATION_DEGRADED` with `qualified_at`, `valid_until`, `qualification_profile_version` and `dependency_fingerprint` cleared. It does not fabricate a result or persist `DEPENDENCY_MISSING`.
+
+Required probes run one at a time in declared order. The first `FAIL`, `UNSUPPORTED`, `TIMEOUT` or `ERROR` stops later required probes. Optional probes retain their declared order and committed semantics. Real non-PASS results are normal qualification outcomes: they are persisted and use `complete()`, not `fail()`.
+
+An unexpected executor/dispatcher exception other than `OperationalPersistenceError`, `OptimisticConcurrencyError` or `ClaimUnavailableError` opens one short failure UoW. It reacquires owned/live state, locks the capability, persists only real results already completed, adds one failure assessment, calls `fail(owned_run, failure_now)`, writes `DEGRADED / QUALIFICATION_FAILED` with qualification-current fields cleared and commits once. It fabricates no result for the throwing probe. A failure during this terminalization propagates without another recovery transaction.
+
+If final ownership or lease validation fails, persist no results, assessment, completion/failure or capability update; propagate the typed error and do not retry.
+
+Mandatory RED matrix:
+
+- start persists `CLAIMED`; Task 22 never persists `RUNNING`;
+- normal owned/live `CLAIMED -> COMPLETED`;
+- internal owned/live `CLAIMED -> FAILED`;
+- terminal states never reactivate;
+- initial UoW closes before dependency or probe work;
+- profile selection uses the durable run version;
+- one dependency timestamp, same worker, exact ID, qualified and fresh only;
+- dependency failure means zero dispatches, zero results, no synthetic `DEPENDENCY_MISSING`, normal `complete()` and `DEGRADED / QUALIFICATION_DEGRADED`;
+- exact sequential profile order and no parallel execution;
+- first required non-PASS stops later required probes;
+- normal `FAIL/UNSUPPORTED/TIMEOUT/ERROR` uses `complete()`;
+- internal exception preserves partial real results, fabricates none, creates one assessment, uses `fail()` and commits once;
+- persistence and ownership errors propagate and never convert to `FAILED`;
+- lost lease persists nothing and never retries;
+- assessment IDs come only from `assessment_id_factory`;
+- ProbeResult IDs remain owned by concrete probe adapters;
+- no UoW or row lock spans external execution.
+
+Run focused RED/GREEN, all qualification and dispatcher regressions, the full non-PostgreSQL suite and `git diff --check`, then commit:
+
+```text
+feat: execute capability qualification runs
+```
+
+No Task-22 phase may add a schema change, migration, UoW API change, reconciler, durable `RUNNING` transition, dynamic dispatch, provider path reconstruction, parallel probe execution or lost-claim retry.
 
 ### Task 23: Qualification Freshness and Requalification Triggers
 
@@ -2547,13 +2659,14 @@ Expected: reconciler and operational runtime are absent.
 def evaluate(self, snapshot: LocalRuntimeSnapshot) -> OperationalReadinessReport:
     self._transition_reconciler.reconcile(self._boot_id)
     records = self._capability_registry.ingest(snapshot)
-    self._qualification_reconciler.reconcile()
     self._qualify_required_and_due_optional(records)
     report = self._readiness_verifier.evaluate(self._context(snapshot))
     if self._readiness_repository.exists(report.report_id):
         self._ready_gate.evaluate(report, self._gate_context(snapshot))
     return report
 ```
+
+`_qualify_required_and_due_optional(records)` uses the closed Task-22 lifecycle for each selected capability: `run = QualificationEngine.start(...)` followed by `QualificationExecutor.execute(run.qualification_run_id)`. It has no qualification reconciler dependency or periodic abandoned-run sweep. Recovery after a crash begins with a later `start()/claim()`, whose atomic replacement marks the expired prior run `ABANDONED`.
 
 Wire operational services after successful LocalRuntime bootstrap. Keep FoundationRuntime as sole state owner and preserve JSON identity/Worker repositories.
 

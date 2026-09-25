@@ -518,7 +518,21 @@ QualificationRun
   revision: int
 ```
 
-`QualificationRunStatus` contiene `CLAIMED`, `RUNNING`, `COMPLETED`, `FAILED` y `ABANDONED`. `CLAIMED` y `RUNNING` no tienen `completed_at`; los estados terminales sí. `revision >= 1`; cada mutación válida de status o lease avanza `revision` exactamente en uno y ocurre bajo el control transaccional del repositorio — `claim()` crea el run, `require_owned_live_run_for_update(..., now)` valida propiedad y vigencia bajo row lock y `complete(...)` finaliza en la misma transacción. Este repositorio no expone `expected_revision`: su concurrencia es transaccional con bloqueo de fila. Un run terminal no vuelve a estado activo.
+`QualificationRunStatus` contiene `CLAIMED`, `RUNNING`, `COMPLETED`, `FAILED` y `ABANDONED`. `CLAIMED` y `RUNNING` no tienen `completed_at`; los estados terminales sí. V0.1-C conserva `RUNNING` en el contrato, pero Task 22 no lo produce: el lease `CLAIMED` representa la propiedad durante la ejecución externa. El ciclo durable implementado es `CLAIMED -> COMPLETED` para resultados normales, `CLAIMED -> FAILED` para una excepción interna de ejecución y `CLAIMED -> ABANDONED` exclusivamente cuando un `claim()` posterior reemplaza atómicamente un claim vencido. `fail()` también acepta un run `RUNNING` durable por compatibilidad del contrato, aunque Task 22 no crea esa transición. `revision >= 1`; cada mutación válida avanza `revision` exactamente en uno bajo control transaccional del repositorio. `claim()` crea o reemplaza el run, `require(run_id)` ofrece la lectura inicial no bloqueante, `require_owned_live_run_for_update(..., now)` valida propiedad y vigencia bajo row lock, y `complete(...)` o `fail(...)` terminalizan en esa misma transacción. No existe una operación general de cambio de estado, renovación, heartbeat, reclaim ni abandono explícito. Un run terminal no vuelve a estado activo.
+
+La extensión estrecha del repositorio es:
+
+```python
+def require(self, run_id: UUID) -> QualificationRun: ...
+
+def fail(
+    self,
+    run: QualificationRun,
+    completed_at: datetime,
+) -> QualificationRun: ...
+```
+
+`require()` no bloquea ni muta. `fail()` sólo se usa después de que la misma UoW obtuvo el run exacto owned/live con row lock; acepta `CLAIMED` o `RUNNING`, fija `FAILED` y el `completed_at` recibido, conserva identidad/profile/lease y no hace commit ni retry.
 
 ### QualificationProfile y ProbeDefinition
 
@@ -887,16 +901,69 @@ Decisiones nunca dependen del texto de una excepción. Discovery failure, probe 
 - un resultado no-PASS en probes optional produce `DEGRADED` cuando `optional_failure_effect=DEGRADE`; con `IGNORE`, preserva `QUALIFIED` y queda en evidence;
 - un record `REVOKED` permanece `REVOKED` sin ejecutar probes.
 
-El engine no mantiene una transacción PostgreSQL abierta durante la ejecución de procesos externos. El flujo exacto es:
+`QualificationEngine` conserva el constructor cerrado en Task 21 `(uow_factory, catalog, utc_clock, run_id_factory)` y es dueño únicamente de `start(...)`. `start()` selecciona el profile, abre una UoW corta, adquiere el claim con lease fijo de 120 seconds y publica `QUALIFICATION_PENDING`. Cuando un `claim()` reemplaza un run vencido y el capability ya está `QUALIFICATION_PENDING`, conserva el record sin `put()`, sin volver por `OBSERVED` y sin incrementar su revisión solo por el reemplazo.
 
-1. en una primera UoW, seleccionar el `QualificationProfile`, pasar su `profile_version` explícitamente a `QualificationRepository.claim`, crear `QualificationRun(CLAIMED, profile_version=profile_version, revision=1)`, actualizar el record a `QUALIFICATION_PENDING` y hacer commit;
-2. ejecutar los probes fuera de esa transacción, una invocación a la vez, dentro del lease fijo de 120 seconds;
-3. en una segunda UoW, bloquear y verificar que `qualification_run_id` conserva el claim y que el lease sigue vigente;
-4. en esa UoW, persistir los `ProbeResult`, el assessment append-only, el record resultante y `QualificationRun(COMPLETED)`, y hacer commit;
-5. un conjunto válido de probe results cierra el run como `COMPLETED`, incluso si el assessment resulta `DEGRADED` o `UNAVAILABLE`;
-6. una excepción interna del engine o runner cierra el run como `FAILED/QUALIFICATION_FAILED` mediante una UoW corta; si PostgreSQL impide registrar ese cierre, el claim expira y un `claim()` posterior lo reemplaza atómicamente marcando el run superseded `ABANDONED`.
+Task 22 introduce un servicio separado:
 
-Un run que perdió su claim o cuyo lease venció no puede persistir results, assessments ni estado actual. El rollback de cualquiera de las UoW evita estados parciales dentro de esa etapa; el estado `QUALIFICATION_PENDING` visible entre etapas representa deliberadamente trabajo en curso o recuperable.
+```python
+class QualificationExecutor:
+    def __init__(
+        self,
+        uow_factory: OperationalUnitOfWorkFactory,
+        catalog: ProfileCatalog,
+        dispatcher: QualificationProbeDispatcher,
+        utc_clock: Callable[[], datetime],
+        assessment_id_factory: Callable[[], UUID],
+    ) -> None: ...
+
+    def execute(self, run_id: UUID) -> CapabilityAssessment: ...
+```
+
+El executor no genera IDs de `ProbeResult`. Cada adapter concreto conserva esa responsabilidad. El flujo exacto separa tres ventanas:
+
+1. una UoW inicial de lectura usa `qualifications.require(run_id)` sin row lock, resuelve el profile exacto desde la versión durable del run y lee el capability actual y los capabilities de dependencia del mismo worker;
+2. después de cerrar esa UoW, evalúa dependencias y ejecuta los probes secuencialmente, sin mantener ninguna UoW operacional ni row lock;
+3. una UoW final obtiene un único `final_now`, reacquire el run mediante `require_owned_live_run_for_update(run_id, final_now)`, bloquea el capability exacto, revalida identidad/profile, agrega results y assessment, completa el run, actualiza el capability bajo su revisión observada y hace un único commit.
+
+El run permanece durablemente `CLAIMED` durante la ejecución externa. Los probes required siguen el orden declarado y el primer resultado distinto de `PASS` detiene los required posteriores. Los optional conservan su orden y semántica declarados. No hay ejecución paralela ni reordenamiento alfabético.
+
+Las dependencias de `QualificationProfile.dependency_requirements` se evalúan antes de cualquier probe usando un solo `dependency_check_time`. Cada dependencia debe tener, para el mismo `worker_id`, el `capability_id` exacto, estado `QUALIFIED`, `valid_until` no nulo y `valid_until > dependency_check_time`. Si falta, está vencida o no está qualified, se ejecutan cero probes y se persisten cero `ProbeResult`: el run termina normalmente mediante `complete(...)`, mientras assessment y capability quedan `DEGRADED / QUALIFICATION_DEGRADED`, con `qualified_at`, `valid_until`, `qualification_profile_version` y `dependency_fingerprint` en `None`. Este precheck no fabrica un resultado ni persiste `ProbeFailureCode.DEPENDENCY_MISSING`.
+
+`FAIL`, `UNSUPPORTED`, `TIMEOUT` y `ERROR` son resultados normales de probes y cierran el run con `complete(...)`, incluso cuando el assessment termina `DEGRADED` o `UNAVAILABLE`. Una excepción interna inesperada del executor o dispatcher, distinta de un error tipado de persistencia, concurrencia u ownership, abre una UoW final corta, reacquire el run owned/live, conserva los resultados reales ya completados, agrega un único assessment de fallo, aplica `fail(..., completed_at=failure_now)` y deja el capability `DEGRADED / QUALIFICATION_FAILED` con los campos de qualification actuales limpiados. No fabrica un resultado para el probe que lanzó. Si esa terminalización falla, el error se propaga sin una segunda recuperación.
+
+Un run que perdió su claim o cuyo lease venció no puede persistir results, assessment, terminalización ni cambio de capability, y no se reintenta. Si PostgreSQL impide registrar un fallo interno, el claim queda expirable; un `claim()` posterior lo reemplaza atómicamente y marca el anterior `ABANDONED`. No existe `QualificationReconciler`, sweep periódico ni llamada `reconcile()` para qualification.
+
+Las fronteras de ejecución son:
+
+```python
+class QualificationProbeDispatcher(Protocol):
+    def run(
+        self,
+        *,
+        run: QualificationRun,
+        definition: ProbeDefinition,
+    ) -> ProbeResult: ...
+
+
+class ProbeExecutionContextProvider(Protocol):
+    def require_provider(
+        self,
+        *,
+        worker_id: UUID,
+        provider_reference: str,
+    ) -> ProviderHandle: ...
+
+    def environment(
+        self,
+        *,
+        worker_id: UUID,
+        policy: str,
+    ) -> tuple[EnvironmentEntry, ...]: ...
+```
+
+La frontera `QualificationProbeDispatcher` decide de forma fija entre owners aprobados. Los probes seguros de Task 17 pertenecen a `SafeProbeRunner`; `storage.local.resource_check` y `storage.local.self_cleaning_write` pertenecen respectivamente a `LocalStorageProbe.resource_check()` y `LocalStorageProbe.self_cleaning_write()`; `postgresql.integrity` pertenece a `PostgreSQLIntegrityProbe.run(*, worker_id, provider_reference)`. Un ID desconocido produce un error sanitizado sin fallback. No hay registro dinámico de callables ni selección por IA.
+
+Para probes de `SafeProbeRunner`, `ProbeExecutionContextProvider` resuelve `ProviderHandle` mediante `(worker_id, provider_reference)` y entrega la tupla inmutable `EnvironmentEntry` para la policy declarada. `provider_reference` es solo identidad de lookup: nunca se decodifica como path ejecutable. `QualificationExecutor` no lee `os.environ`, y los probes internos reciben únicamente el contexto exigido por sus APIs ya cerradas.
 
 ### Requalification y lease
 
