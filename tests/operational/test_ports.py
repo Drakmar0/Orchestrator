@@ -20,8 +20,17 @@ from orchestrator.operational.contracts.audit import (
     OperationalAuditEventType,
     OperationalAuditRecord,
 )
-from orchestrator.operational.contracts.capabilities import CapabilityAssessment, CapabilityRecord
-from orchestrator.operational.contracts.qualification import ProbeDefinition, ProbeResult, QualificationRun
+from orchestrator.operational.contracts.capabilities import (
+    CapabilityAssessment,
+    CapabilityRecord,
+    CapabilityFailureCode,
+)
+from orchestrator.operational.contracts.qualification import (
+    ProbeDefinition,
+    ProbeResult,
+    QualificationRun,
+    QualificationRunStatus,
+)
 from orchestrator.operational.contracts.readiness import (
     OperationalReadinessReport,
     ReadinessCheck,
@@ -90,14 +99,18 @@ def make_result() -> ProbeResult:
 
 
 def make_run(lease: datetime, profile_version: str) -> QualificationRun:
-    return QualificationRun.model_construct(
+    return QualificationRun(
         qualification_run_id=RUN_ID,
         capability_id=CAPABILITY_ID,
         worker_id=WORKER_ID,
         provider_reference=PROVIDER,
         profile_version=profile_version,
+        status=QualificationRunStatus.CLAIMED,
         started_at=NOW,
+        completed_at=None,
         lease_expires_at=lease,
+        probe_result_ids=(),
+        failure_code=None,
         revision=1,
     )
 
@@ -193,9 +206,36 @@ class FakeQualificationRepository:
         self.run = make_run(lease_expires_at, profile_version)
         return self.run
 
+    def require(self, run_id: UUID) -> QualificationRun:
+        if self.run is None or self.run.qualification_run_id != run_id:
+            raise OperationalPersistenceError("qualification run not found")
+        return self.run
+
     def require_owned_live_run_for_update(self, run_id: UUID, now: datetime) -> QualificationRun:
         if self.run is None or self.run.qualification_run_id != run_id or now >= self.run.lease_expires_at:
             raise ClaimUnavailableError("qualification claim unavailable")
+        return self.run
+
+    def fail(
+        self,
+        run: QualificationRun,
+        completed_at: datetime,
+    ) -> QualificationRun:
+        if run.status not in {
+            QualificationRunStatus.CLAIMED,
+            QualificationRunStatus.RUNNING,
+        }:
+            raise OperationalPersistenceError(
+                "qualification run cannot fail from terminal status",
+            )
+        self.run = run.model_copy(
+            update={
+                "status": QualificationRunStatus.FAILED,
+                "completed_at": completed_at,
+                "failure_code": CapabilityFailureCode.QUALIFICATION_FAILED,
+                "revision": run.revision + 1,
+            }
+        )
         return self.run
 
     def add_results(self, results: tuple[ProbeResult, ...]) -> None:
@@ -389,7 +429,15 @@ def test_capability_key_rejects_empty_identifiers(capability_id: str, provider_r
 
 def test_repository_protocols_expose_only_approved_methods() -> None:
     assert method_names(CapabilityRepository) == {"get", "require", "require_for_update", "list_current", "add", "put", "add_assessment"}
-    assert method_names(QualificationRepository) == {"claim", "require_owned_live_run_for_update", "add_results", "add_assessment", "complete"}
+    assert method_names(QualificationRepository) == {
+        "claim",
+        "require",
+        "require_owned_live_run_for_update",
+        "fail",
+        "add_results",
+        "add_assessment",
+        "complete",
+    }
     assert method_names(ReadinessRepository) == {"claim", "require_owned_live_claim_for_update", "add_report", "add_checks", "complete", "get", "exists"}
     assert method_names(ReadyGateRepository) == {"add_decision", "get_decision", "add_transition", "get_transition", "require", "list_pending", "put_transition"}
     assert method_names(OperationalAuditRepository) == {"append", "get", "query"}
@@ -673,3 +721,33 @@ def test_ports_package_init_is_only_a_package_marker() -> None:
 def test_persistence_error_taxonomy_is_exact() -> None:
     assert set(OperationalPersistenceError.__subclasses__()) == {OptimisticConcurrencyError, ClaimUnavailableError, AppendOnlyConflictError}
     assert OperationalPersistenceError.__bases__ == (RuntimeError,)
+
+
+
+def test_qualification_lifecycle_extension_signatures_are_exact() -> None:
+    require_signature = inspect.signature(QualificationRepository.require)
+    assert tuple(require_signature.parameters) == ("self", "run_id")
+    assert get_type_hints(QualificationRepository.require) == {
+        "run_id": UUID,
+        "return": QualificationRun,
+    }
+
+    fail_signature = inspect.signature(QualificationRepository.fail)
+    assert tuple(fail_signature.parameters) == ("self", "run", "completed_at")
+    assert get_type_hints(QualificationRepository.fail) == {
+        "run": QualificationRun,
+        "completed_at": datetime,
+        "return": QualificationRun,
+    }
+
+
+def test_qualification_repository_exposes_no_general_lifecycle_mutator() -> None:
+    assert not method_names(QualificationRepository) & {
+        "start_execution",
+        "mark_running",
+        "abandon",
+        "renew",
+        "heartbeat",
+        "reclaim",
+        "update_status",
+    }

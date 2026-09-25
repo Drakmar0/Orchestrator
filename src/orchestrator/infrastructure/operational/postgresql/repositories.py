@@ -115,6 +115,10 @@ _QUALIFICATION_READ_FAILED = "qualification run read failed"
 _QUALIFICATION_CAPABILITY_NOT_FOUND = "qualification capability record not found"
 _QUALIFICATION_MAPPING_FAILED = "qualification run mapping failed"
 _QUALIFICATION_WRITE_FAILED = "qualification run write failed"
+_QUALIFICATION_NOT_FOUND = "qualification run not found"
+_QUALIFICATION_TERMINAL_FAILURE_REJECTED = (
+    "qualification run cannot fail from terminal status"
+)
 _QUALIFICATION_REVISION_CHANGED = "qualification revision changed"
 _PROBE_RESULT_READ_FAILED = "probe result read failed"
 _PROBE_RESULT_MAPPING_FAILED = "probe result mapping failed"
@@ -560,6 +564,20 @@ class SqlQualificationRepository:
         )
         return claimed
 
+    def require(self, run_id: UUID) -> QualificationRun:
+        row = _fetch_row(
+            _QUALIFICATION_READ_FAILED,
+            self._session,
+            _qualification_run_by_id(run_id),
+        )
+        if row is None:
+            raise OperationalPersistenceError(_QUALIFICATION_NOT_FOUND) from None
+        return _map_from_row(
+            _QUALIFICATION_MAPPING_FAILED,
+            QualificationRunMapper.from_row,
+            row,
+        )
+
     def require_owned_live_run_for_update(
         self,
         run_id: UUID,
@@ -583,6 +601,35 @@ class SqlQualificationRepository:
         ):
             raise ClaimUnavailableError(_QUALIFICATION_CLAIM_UNAVAILABLE)
         return run
+
+    def fail(
+        self,
+        run: QualificationRun,
+        completed_at: datetime,
+    ) -> QualificationRun:
+        if run.status not in _ACTIVE_QUALIFICATION_STATUSES:
+            raise OperationalPersistenceError(
+                _QUALIFICATION_TERMINAL_FAILURE_REJECTED,
+            ) from None
+        failed = run.model_copy(
+            update={
+                "status": QualificationRunStatus.FAILED,
+                "completed_at": completed_at,
+                "failure_code": CapabilityFailureCode.QUALIFICATION_FAILED,
+                "revision": run.revision + 1,
+            },
+        )
+        affected = _execute_rowcount(
+            _QUALIFICATION_WRITE_FAILED,
+            self._session,
+            _qualification_completion_update(
+                failed,
+                observed_revision=run.revision,
+            ),
+        )
+        if affected != 1:
+            raise OptimisticConcurrencyError(_QUALIFICATION_REVISION_CHANGED) from None
+        return failed
 
     def add_results(self, results: tuple[ProbeResult, ...]) -> None:
         for result in results:

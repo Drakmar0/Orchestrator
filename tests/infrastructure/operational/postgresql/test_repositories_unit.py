@@ -950,7 +950,9 @@ def test_capability_repository_source_never_commits_resolves_secrets_or_migrates
 
 QUALIFICATION_PUBLIC_METHODS = (
     "claim",
+    "require",
     "require_owned_live_run_for_update",
+    "fail",
     "add_results",
     "add_assessment",
     "complete",
@@ -1382,6 +1384,127 @@ def test_qualification_claim_uses_no_clock_beyond_the_incoming_started_at(
     assert row_values(superseded_row)["completed_at"] == started
     assert row_values(session.added[0])["started_at"] == started
     assert row_values(session.added[0])["lease_expires_at"] == expires
+
+
+def test_qualification_require_reads_exact_run_without_lock_or_mutation() -> None:
+    expected = qualification_run()
+    row = QualificationRunMapper.to_row(expected)
+    original = row_values(row)
+    session = RecordingSession(scalar_results=(row,))
+
+    observed = qualification_repository(session).require(RUN_ID)
+
+    assert observed == expected
+    assert statement_kinds(session) == ["select"]
+    assert session.scalar_statements[0]._for_update_arg is None
+    assert where_values(session.scalar_statements[0]) == {
+        "qualification_run_id": RUN_ID,
+    }
+    assert row_values(row) == original
+    assert session.added == []
+    assert session.deleted == []
+    assert_no_transaction_control(session)
+
+
+def test_qualification_require_missing_uses_sanitized_require_convention() -> None:
+    session = RecordingSession(scalar_results=(None,))
+
+    with pytest.raises(OperationalPersistenceError) as captured:
+        qualification_repository(session).require(RUN_ID)
+
+    assert str(captured.value) == "qualification run not found"
+    assert captured.value.__cause__ is None
+    assert where_values(session.scalar_statements[0]) == {
+        "qualification_run_id": RUN_ID,
+    }
+    assert statement_kinds(session) == ["select"]
+    assert_no_transaction_control(session)
+
+
+@pytest.mark.parametrize(
+    "status",
+    (QualificationRunStatus.CLAIMED, QualificationRunStatus.RUNNING),
+)
+def test_qualification_fail_terminalizes_only_an_active_owned_run(
+    status: QualificationRunStatus,
+) -> None:
+    run = qualification_run(status=status)
+    completed_at = STARTED_AT + timedelta(seconds=5)
+    session = RecordingSession(rowcount=1)
+
+    failed = qualification_repository(session).fail(run, completed_at)
+
+    assert failed.status is QualificationRunStatus.FAILED
+    assert failed.completed_at == completed_at
+    assert failed.failure_code is CapabilityFailureCode.QUALIFICATION_FAILED
+    assert failed.revision == run.revision + 1
+    assert failed.qualification_run_id == run.qualification_run_id
+    assert failed.profile_version == run.profile_version
+    assert failed.lease_expires_at == run.lease_expires_at
+    assert run.status is status
+    assert run.completed_at is None
+
+    statement = only_statement_of_kind(session, "update")
+    assert where_values(statement) == {
+        "qualification_run_id": run.qualification_run_id,
+        "revision": run.revision,
+    }
+    values = update_values(statement)
+    assert values == {
+        "status": QualificationRunStatus.FAILED,
+        "completed_at": completed_at,
+        "probe_result_ids": [],
+        "failure_code": CapabilityFailureCode.QUALIFICATION_FAILED,
+        "revision": run.revision + 1,
+    }
+    assert "lease_expires_at" not in values
+    assert session.scalar_statements == []
+    assert_no_transaction_control(session)
+
+
+@pytest.mark.parametrize(
+    "status",
+    (
+        QualificationRunStatus.COMPLETED,
+        QualificationRunStatus.FAILED,
+        QualificationRunStatus.ABANDONED,
+    ),
+)
+def test_qualification_fail_rejects_terminal_source_without_writing(
+    status: QualificationRunStatus,
+) -> None:
+    run = terminal_run(status)
+    session = RecordingSession(rowcount=1)
+
+    with pytest.raises(OperationalPersistenceError) as captured:
+        qualification_repository(session).fail(
+            run,
+            STARTED_AT + timedelta(seconds=5),
+        )
+
+    assert str(captured.value) == (
+        "qualification run cannot fail from terminal status"
+    )
+    assert captured.value.__cause__ is None
+    assert session.statements == []
+    assert_no_transaction_control(session)
+
+
+def test_qualification_fail_zero_rows_raises_without_retry() -> None:
+    run = qualification_run()
+    session = RecordingSession(rowcount=0)
+
+    with pytest.raises(OptimisticConcurrencyError) as captured:
+        qualification_repository(session).fail(
+            run,
+            STARTED_AT + timedelta(seconds=5),
+        )
+
+    assert str(captured.value) == "qualification revision changed"
+    assert len(statements_of_kind(session, "update")) == 1
+    assert session.added == []
+    assert session.deleted == []
+    assert_no_transaction_control(session)
 
 
 def test_require_owned_live_run_for_update_requests_a_row_lock() -> None:
