@@ -22,6 +22,12 @@ SENTINELS_TABLE = "integrity_sentinels"
 
 
 def upgrade() -> None:
+    # Alembic's default version column is VARCHAR(32), shorter than this
+    # revision identifier. Widen it before Alembic records the new head.
+    op.execute(
+        "ALTER TABLE alembic_version "
+        "ALTER COLUMN version_num TYPE VARCHAR(64)"
+    )
     op.execute(f"CREATE SCHEMA {HEALTHCHECK_SCHEMA}")
     op.create_table(
         SENTINELS_TABLE,

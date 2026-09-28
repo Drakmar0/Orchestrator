@@ -436,11 +436,15 @@ def test_forward_healthcheck_revision_creates_schema_then_table() -> None:
     upgrade = _record_ops(module, "upgrade")
     downgrade = _record_ops(module, "downgrade")
     kinds = [kind for kind, _args, _kwargs in upgrade]
-    assert kinds == ["execute", "create_table"]
-    assert _executed_statements(upgrade) == ["CREATE SCHEMA orchestrator_healthcheck"]
+    assert kinds == ["execute", "execute", "create_table"]
+    assert _executed_statements(upgrade) == [
+        "ALTER TABLE alembic_version ALTER COLUMN version_num TYPE VARCHAR(64)",
+        "CREATE SCHEMA orchestrator_healthcheck",
+    ]
     # Schema creation lands before the table creation.
     assert upgrade[0][0] == "execute"
-    assert upgrade[1][0] == "create_table"
+    assert upgrade[1][0] == "execute"
+    assert upgrade[2][0] == "create_table"
     assert _created_tables(upgrade) == ["integrity_sentinels"]
     assert _created_table_schemas(upgrade) == ["orchestrator_healthcheck"]
 
@@ -449,7 +453,8 @@ def test_forward_healthcheck_revision_creates_schema_then_table() -> None:
     assert _dropped_tables(downgrade) == ["integrity_sentinels"]
     assert _dropped_table_schemas(downgrade) == ["orchestrator_healthcheck"]
     assert _executed_statements(downgrade) == ["DROP SCHEMA orchestrator_healthcheck"]
-    assert len(upgrade) == len(downgrade) == 2
+    assert len(upgrade) == 3
+    assert len(downgrade) == 2
 
     migrated = _rebuild_tables(upgrade)["orchestrator_healthcheck.integrity_sentinels"]
     assert migrated.schema == "orchestrator_healthcheck"
