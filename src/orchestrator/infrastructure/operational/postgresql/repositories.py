@@ -215,7 +215,7 @@ def _add_row(message: str, session: Session, row: object) -> None:
         raise OperationalPersistenceError(message) from None
 
 
-def _execute_rowcount(message: str, session: Session, statement: Update) -> int:
+def _execute_rowcount(message: str, session: Session, statement: object) -> int:
     """Execute one revision-conditioned statement and expose affected rows."""
     try:
         return session.execute(statement).rowcount
@@ -1390,29 +1390,39 @@ class SqlOperationalAuditRepository:
         self._session = session
 
     def append(self, record: OperationalAuditRecord) -> None:
-        row = _fetch_row(
+        row = _map_to_row(
+            _AUDIT_MAPPING_FAILED,
+            OperationalAuditMapper.to_row,
+            record,
+        )
+        inserted = _execute_rowcount(
+            _AUDIT_WRITE_FAILED,
+            self._session,
+            pg_insert(OperationalAuditRecordRow)
+            .values(
+                **{
+                    column.name: getattr(row, column.name)
+                    for column in OperationalAuditRecordRow.__table__.columns
+                },
+            )
+            .on_conflict_do_nothing(),
+        )
+        if inserted == 1:
+            return
+        existing = _fetch_row(
             _AUDIT_READ_FAILED,
             self._session,
             _operational_audit_by_id(record.audit_id),
         )
-        if row is not None:
-            persisted = _map_from_row(
-                _AUDIT_MAPPING_FAILED,
-                OperationalAuditMapper.from_row,
-                row,
-            )
-            if persisted != record:
-                raise AppendOnlyConflictError(_AUDIT_CONTENT_CONFLICT)
-            return
-        _add_row(
-            _AUDIT_WRITE_FAILED,
-            self._session,
-            _map_to_row(
-                _AUDIT_MAPPING_FAILED,
-                OperationalAuditMapper.to_row,
-                record,
-            ),
+        if existing is None:
+            raise OperationalPersistenceError(_AUDIT_READ_FAILED) from None
+        persisted = _map_from_row(
+            _AUDIT_MAPPING_FAILED,
+            OperationalAuditMapper.from_row,
+            existing,
         )
+        if persisted != record:
+            raise AppendOnlyConflictError(_AUDIT_CONTENT_CONFLICT)
 
     def get(self, audit_id: UUID) -> OperationalAuditRecord | None:
         row = _fetch_row(

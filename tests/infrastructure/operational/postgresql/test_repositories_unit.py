@@ -2993,16 +2993,16 @@ def revocation_cleared_record(*, audit_id: UUID = AUDIT_ID_B) -> OperationalAudi
 
 def test_audit_append_inserts_once_for_a_new_audit_id() -> None:
     record = audit_record()
-    session = RecordingSession(scalar_results=(None,))
+    session = RecordingSession()
 
     audit_repository(session).append(record)
 
-    assert len(session.added) == 1
-    assert isinstance(session.added[0], OperationalAuditRecordRow)
-    assert row_values(session.added[0]) == row_values(
-        OperationalAuditMapper.to_row(record),
-    )
-    assert statement_kinds(session) == ["select"]
+    assert session.added == []
+    assert len(session.inserted) == 1
+    compiled = session.inserted[0].compile(dialect=postgresql.dialect())
+    assert "ON CONFLICT DO NOTHING" in str(compiled)
+    assert compiled.params == row_values(OperationalAuditMapper.to_row(record))
+    assert statement_kinds(session) == ["insert"]
     assert session.deleted == []
     assert_no_transaction_control(session)
 
@@ -3010,11 +3010,12 @@ def test_audit_append_inserts_once_for_a_new_audit_id() -> None:
 def test_audit_append_identical_retry_is_a_noop_without_mutation() -> None:
     persisted = OperationalAuditMapper.to_row(audit_record())
     persisted_before = row_values(persisted)
-    session = RecordingSession(scalar_results=(persisted,))
+    session = RecordingSession(rowcount=0, scalar_results=(persisted,))
 
     assert audit_repository(session).append(audit_record()) is None
 
     assert session.added == []
+    assert len(session.inserted) == 1
     assert session.deleted == []
     assert row_values(persisted) == persisted_before
     assert_no_transaction_control(session)
@@ -3024,12 +3025,13 @@ def test_audit_append_divergent_retry_conflicts_and_keeps_the_original_row() -> 
     persisted = OperationalAuditMapper.to_row(audit_record())
     persisted_before = row_values(persisted)
     divergent = audit_record(occurred_at=NOW + timedelta(seconds=1))
-    session = RecordingSession(scalar_results=(persisted,))
+    session = RecordingSession(rowcount=0, scalar_results=(persisted,))
 
     with pytest.raises(AppendOnlyConflictError) as captured:
         audit_repository(session).append(divergent)
 
     assert session.added == []
+    assert len(session.inserted) == 1
     assert session.deleted == []
     assert row_values(persisted) == persisted_before
     assert "update" not in statement_kinds(session)
@@ -3745,18 +3747,29 @@ def test_append_only_guard_holds_for_every_task12_append_operation(
     persisted_row: Callable[[], object],
     conflict_message: str,
 ) -> None:
+    is_audit = name == "operational-audit"
     new_session = RecordingSession(scalar_results=(None,))
     insert_new(new_session)
 
-    assert len(new_session.added) == 1, name
-    assert row_values(new_session.added[0]) == row_values(persisted_row()), name
+    if is_audit:
+        assert new_session.added == [], name
+        assert len(new_session.inserted) == 1, name
+        assert "ON CONFLICT DO NOTHING" in str(
+            new_session.inserted[0].compile(dialect=postgresql.dialect()),
+        ), name
+    else:
+        assert len(new_session.added) == 1, name
+        assert row_values(new_session.added[0]) == row_values(persisted_row()), name
     assert new_session.deleted == [], name
     assert_no_transaction_control(new_session)
 
     persisted = persisted_row()
     before = row_values(persisted)
 
-    retry_session = RecordingSession(scalar_results=(persisted,))
+    retry_session = RecordingSession(
+        scalar_results=(persisted,),
+        rowcount=0 if is_audit else 1,
+    )
     retry_identical(retry_session)
 
     assert retry_session.added == [], name
@@ -3764,7 +3777,10 @@ def test_append_only_guard_holds_for_every_task12_append_operation(
     assert row_values(persisted) == before, name
     assert_no_transaction_control(retry_session)
 
-    divergent_session = RecordingSession(scalar_results=(persisted,))
+    divergent_session = RecordingSession(
+        scalar_results=(persisted,),
+        rowcount=0 if is_audit else 1,
+    )
     with pytest.raises(AppendOnlyConflictError) as captured:
         retry_divergent(divergent_session)
 
