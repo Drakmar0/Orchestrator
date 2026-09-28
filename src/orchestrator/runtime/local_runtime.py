@@ -9,6 +9,7 @@ import shutil
 from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Protocol
 from uuid import UUID, uuid4
 
 from orchestrator.config.loader import load_runtime_config
@@ -55,6 +56,7 @@ from orchestrator.infrastructure.discovery.windows.software import (
     WindowsSoftwareCollector,
 )
 from orchestrator.infrastructure.persistence.workers import LocalWorkerRegistry
+from orchestrator.operational.contracts.readiness import OperationalReadinessReport
 from orchestrator.runtime.bootstrap import FoundationRuntime
 from orchestrator.runtime.local_snapshot import (
     IncompleteDiscoveryError,
@@ -79,6 +81,15 @@ class _InvalidClockError(RuntimeError):
     """The injected clock returned a naive or non-UTC datetime."""
 
 
+class OperationalReadinessEvaluator(Protocol):
+    """Injected operational lifecycle executed after local bootstrap."""
+
+    def evaluate(
+        self,
+        snapshot: LocalRuntimeSnapshot,
+    ) -> OperationalReadinessReport: ...
+
+
 class LocalRuntime:
     """Coordinate one local runtime bootstrap without a second state machine."""
 
@@ -90,12 +101,18 @@ class LocalRuntime:
         discovery_factory: Callable[[Worker], DiscoveryCoordinator],
         clock: Callable[[], datetime],
         event_id_factory: Callable[[], UUID],
+        operational_runtime_factory: Callable[
+            [FoundationRuntime], OperationalReadinessEvaluator
+        ] | None = None,
     ) -> None:
         self._foundation = foundation_runtime
         self._worker_registry = worker_registry
         self._discovery_factory = discovery_factory
         self._clock = clock
         self._event_id_factory = event_id_factory
+        self._operational_runtime_factory = operational_runtime_factory
+        self._operational_runtime: OperationalReadinessEvaluator | None = None
+        self._last_snapshot: LocalRuntimeSnapshot | None = None
         self._correlation_id: UUID | None = None
         self._last_event_id: UUID | None = None
 
@@ -208,6 +225,7 @@ class LocalRuntime:
                 "runtime.local.initialized",
                 {"worker_id": str(snapshot.worker.worker_id)},
             )
+            self._last_snapshot = snapshot
             return snapshot
         except _InvalidClockError:
             return await self._fail_terminal(
@@ -224,6 +242,20 @@ class LocalRuntime:
                 worker,
                 LocalRuntimeFailureCode.UNEXPECTED_RUNTIME_FAILURE,
             )
+
+    def evaluate_operational_readiness(self, snapshot: LocalRuntimeSnapshot):
+        """Run operational services explicitly after a successful local boot."""
+        if snapshot is not self._last_snapshot:
+            raise RuntimeError(
+                "operational readiness requires the latest successful snapshot",
+            )
+        if self._operational_runtime_factory is None:
+            raise RuntimeError("operational runtime is not configured")
+        if self._operational_runtime is None:
+            self._operational_runtime = self._operational_runtime_factory(
+                self._foundation,
+            )
+        return self._operational_runtime.evaluate(snapshot)
 
     def _completeness(self, report: DiscoveryReport) -> tuple[bool, int]:
         """Strict completeness view using the same rules as the snapshot builder."""
@@ -375,6 +407,9 @@ def build_local_runtime(
     config_path: Path | None = None,
     environ: Mapping[str, str] | None = None,
     overrides: Mapping[str, object] | None = None,
+    operational_runtime_factory: Callable[
+        [FoundationRuntime], OperationalReadinessEvaluator
+    ] | None = None,
 ) -> LocalRuntime:
     """Load validated configuration and wire local persistence and discovery."""
     config = load_runtime_config(
@@ -391,4 +426,5 @@ def build_local_runtime(
         discovery_factory=lambda worker: coordinator,
         clock=utc_clock,
         event_id_factory=uuid4,
+        operational_runtime_factory=operational_runtime_factory,
     )

@@ -511,8 +511,51 @@ def test_constructor_signature_has_no_external_event_bus() -> None:
         "discovery_factory",
         "clock",
         "event_id_factory",
+        "operational_runtime_factory",
     ]
     assert "event_bus" not in parameters
+
+
+def test_operational_runtime_is_injected_and_runs_only_after_successful_bootstrap() -> None:
+    from orchestrator.runtime.local_runtime import LocalRuntime
+
+    foundation = runtime_in_state(SystemState.INITIALIZING)
+    registry = FakeWorkerRegistry()
+    coordinator = StubCoordinator(report=complete_report())
+    discovery_factory, _ = make_factory(coordinator)
+    event_id_factory, _ = make_id_factory()
+    calls = []
+    expected_report = object()
+
+    class OperationalRuntime:
+        def evaluate(self, snapshot):
+            calls.append(("evaluate", snapshot))
+            return expected_report
+
+    def runtime_factory(received_foundation):
+        assert received_foundation is foundation
+        calls.append(("factory", received_foundation))
+        return OperationalRuntime()
+
+    runtime = LocalRuntime(
+        foundation_runtime=foundation,
+        worker_registry=registry,
+        discovery_factory=discovery_factory,
+        clock=make_clock(),
+        event_id_factory=event_id_factory,
+        operational_runtime_factory=runtime_factory,
+    )
+
+    snapshot = asyncio.run(run_bootstrap(
+        runtime,
+        identity=system_identity(),
+        security=security_context(),
+    ))
+
+    assert snapshot is not None
+    assert calls == []
+    assert runtime.evaluate_operational_readiness(snapshot) is expected_report
+    assert calls == [("factory", foundation), ("evaluate", snapshot)]
 
 
 def test_bootstrap_signature_exact() -> None:
