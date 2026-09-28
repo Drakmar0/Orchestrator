@@ -31,14 +31,19 @@ class BootstrapComponent:
 _ALLOWED_TRANSITIONS: dict[SystemState, frozenset[SystemState]] = {
     SystemState.CREATED: frozenset({SystemState.INITIALIZING}),
     SystemState.INITIALIZING: frozenset(
-        {SystemState.DEGRADED, SystemState.LOCKED, SystemState.FAILED},
+        {
+            SystemState.DEGRADED,
+            SystemState.LOCKED,
+            SystemState.FAILED,
+            SystemState.READY,
+        },
     ),
     SystemState.DEGRADED: frozenset({SystemState.LOCKED, SystemState.FAILED}),
 }
 
 
 class FoundationRuntime:
-    """Initialize the foundation without allowing a READY state."""
+    """Initialize the foundation and expose its approved state transitions."""
 
     def __init__(
         self,

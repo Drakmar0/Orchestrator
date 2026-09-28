@@ -228,6 +228,7 @@ APPROVED_TRANSITIONS = (
     (SystemState.INITIALIZING, SystemState.DEGRADED),
     (SystemState.INITIALIZING, SystemState.LOCKED),
     (SystemState.INITIALIZING, SystemState.FAILED),
+    (SystemState.INITIALIZING, SystemState.READY),
     (SystemState.DEGRADED, SystemState.LOCKED),
     (SystemState.DEGRADED, SystemState.FAILED),
 )
@@ -238,6 +239,11 @@ REACHABLE_STATES = (
     SystemState.DEGRADED,
     SystemState.FAILED,
     SystemState.LOCKED,
+)
+
+READY_REJECTED_STATES = tuple(
+    state for state in REACHABLE_STATES
+    if state is not SystemState.INITIALIZING
 )
 
 
@@ -323,7 +329,7 @@ def test_failed_is_terminal() -> None:
     assert runtime.state is SystemState.FAILED
 
 
-@pytest.mark.parametrize("state", REACHABLE_STATES)
+@pytest.mark.parametrize("state", READY_REJECTED_STATES)
 def test_ready_is_rejected_from_every_reachable_state(
     state: SystemState,
 ) -> None:
@@ -438,3 +444,22 @@ def test_state_is_written_only_by_init_and_transition_to() -> None:
 
     assert writes, "expected _state writes in __init__ and transition_to()"
     assert {owner for owner, _ in writes} == {"__init__", "transition_to"}
+
+
+def test_v01c_adds_only_initializing_to_ready() -> None:
+    from orchestrator.runtime.bootstrap import FoundationRuntime
+
+    runtime = FoundationRuntime()
+    runtime.transition_to(SystemState.INITIALIZING)
+    runtime.transition_to(SystemState.READY)
+    assert runtime.state is SystemState.READY
+
+    for source in (
+        SystemState.CREATED,
+        SystemState.DEGRADED,
+        SystemState.LOCKED,
+        SystemState.FAILED,
+    ):
+        runtime = runtime_in_state(source)
+        with pytest.raises(RuntimeError):
+            runtime.transition_to(SystemState.READY)
