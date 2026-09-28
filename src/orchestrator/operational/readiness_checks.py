@@ -1,6 +1,6 @@
 """Pure local readiness checks and the isolated event-delivery check."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import datetime
 from typing import Protocol
 from uuid import UUID
@@ -13,16 +13,31 @@ from orchestrator.contracts.system import HealthState
 from orchestrator.contracts.workers import Worker
 from orchestrator.infrastructure.events.bus import EventBus, EventDeliveryError
 from orchestrator.infrastructure.operational.postgresql.schema import schema_is_compatible
-from orchestrator.operational.contracts.common import RequirementLevel
-from orchestrator.operational.contracts.common import SchemaCompatibilityPolicy
-from orchestrator.operational.contracts.qualification import ProbeResult, ProbeOutcome
+from orchestrator.operational.contracts.capabilities import (
+    CapabilityRecord,
+    CapabilityRecordStatus,
+    OperationalProfile,
+)
+from orchestrator.operational.contracts.common import (
+    EvidenceEntry,
+    ProfileReference,
+    RequirementLevel,
+    SchemaCompatibilityPolicy,
+    canonical_evidence,
+)
+from orchestrator.operational.contracts.qualification import ProbeOutcome, ProbeResult
 from orchestrator.operational.contracts.readiness import (
+    OperationalReadinessPolicy,
     ReadinessCheck,
     ReadinessCheckStatus,
     ReadinessFailureCode,
 )
 from orchestrator.operational.profiles import ProfileCatalog, ProfileCatalogLookupError
 from orchestrator.operational.ports.schema import SchemaRevisionReader
+from orchestrator.operational.qualification_freshness import (
+    CurrentQualificationFacts,
+    is_qualification_fresh,
+)
 
 
 class _ScalarResult(Protocol):
@@ -49,6 +64,7 @@ def _check(
     status: ReadinessCheckStatus,
     now: datetime,
     failure_code: ReadinessFailureCode | None = None,
+    evidence: tuple[EvidenceEntry, ...] = (),
 ) -> ReadinessCheck:
     return ReadinessCheck(
         check_id=check_id,
@@ -60,7 +76,7 @@ def _check(
         ),
         evaluated_at=now,
         failure_code=failure_code,
-        evidence=(),
+        evidence=canonical_evidence(evidence),
     )
 
 
@@ -260,3 +276,105 @@ def persistence_integrity_check(
             ReadinessFailureCode.PERSISTENCE_INTEGRITY_FAILED,
         )
     return _check("persistence_integrity", ReadinessCheckStatus.PASS, now)
+
+
+def capability_checks(
+    profile: OperationalProfile,
+    records: tuple[CapabilityRecord, ...],
+    current_facts: Mapping[tuple[str, str], CurrentQualificationFacts],
+    policy: OperationalReadinessPolicy,
+    now: datetime,
+    freshness_check: Callable[
+        [CapabilityRecord, CurrentQualificationFacts, datetime],
+        bool,
+    ] = is_qualification_fresh,
+) -> tuple[ReadinessCheck, ...]:
+    """Evaluate required qualification and freshness plus optional capabilities."""
+    profile_is_compatible = ProfileReference(
+        profile_id=profile.profile_id,
+        profile_version=profile.profile_version,
+    ) in policy.compatible_profiles
+    by_capability: dict[str, list[CapabilityRecord]] = {}
+    for record in records:
+        by_capability.setdefault(record.capability_id, []).append(record)
+
+    required_capabilities_ok = profile_is_compatible
+    required_freshness_ok = profile_is_compatible
+    required_evidence: list[EvidenceEntry] = []
+    freshness_evidence: list[EvidenceEntry] = []
+    optional_checks: list[ReadinessCheck] = []
+
+    for requirement in profile.requirements:
+        candidates = tuple(by_capability.get(requirement.capability_id, ()))
+        qualified = tuple(
+            item for item in candidates
+            if item.status is CapabilityRecordStatus.QUALIFIED
+            and item.qualification_profile_version == requirement.qualification_profile_version
+            and bool(item.provider_reference)
+        )
+        fresh = tuple(
+            item for item in qualified
+            if (facts := current_facts.get((item.capability_id, item.provider_reference))) is not None
+            and freshness_check(item, facts, now)
+        )
+        if requirement.requirement is RequirementLevel.REQUIRED:
+            required_capabilities_ok = required_capabilities_ok and bool(qualified)
+            required_freshness_ok = (
+                required_freshness_ok
+                and (bool(fresh) if policy.qualification_freshness_required else True)
+            )
+            required_evidence.extend(
+                evidence for item in qualified for evidence in item.evidence
+            )
+            freshness_evidence.extend(
+                evidence for item in fresh for evidence in item.evidence
+            )
+        else:
+            check_id = f"{policy.optional_capability_check_prefix}{requirement.capability_id}"
+            if not profile_is_compatible or not fresh:
+                code = (
+                    ReadinessFailureCode.QUALIFICATION_EXPIRED
+                    if qualified
+                    else ReadinessFailureCode.REQUIRED_CAPABILITY_NOT_QUALIFIED
+                )
+                optional_checks.append(
+                    _check(
+                        check_id,
+                        ReadinessCheckStatus.WARNING,
+                        now,
+                        code,
+                        canonical_evidence(tuple(
+                            evidence for item in candidates for evidence in item.evidence
+                        )),
+                    ),
+                )
+            else:
+                optional_checks.append(
+                    _check(
+                        check_id,
+                        ReadinessCheckStatus.PASS,
+                        now,
+                        evidence=canonical_evidence(tuple(
+                            evidence for item in fresh for evidence in item.evidence
+                        )),
+                    ),
+                )
+
+    required_check = _check(
+        "required_capabilities",
+        ReadinessCheckStatus.PASS if required_capabilities_ok else ReadinessCheckStatus.FAIL,
+        now,
+        None if required_capabilities_ok else ReadinessFailureCode.REQUIRED_CAPABILITY_NOT_QUALIFIED,
+        tuple(required_evidence),
+    )
+    freshness_check_result = _check(
+        "qualification_freshness",
+        ReadinessCheckStatus.PASS if required_freshness_ok else ReadinessCheckStatus.FAIL,
+        now,
+        None if required_freshness_ok else ReadinessFailureCode.QUALIFICATION_EXPIRED,
+        tuple(freshness_evidence),
+    )
+    return tuple(sorted(
+        (required_check, freshness_check_result, *optional_checks),
+        key=lambda item: item.check_id,
+    ))
