@@ -312,4 +312,3 @@ def test_unexpected_capability_check_failure_is_sanitized(monkeypatch) -> None:
     assert all(checks[f"optional_capability.{item}"].status is ReadinessCheckStatus.WARNING
                for item in ("container.docker", "editor.vscode", "runtime.node", "runtime.npm"))
     assert "private provider details" not in repr(report)
-
