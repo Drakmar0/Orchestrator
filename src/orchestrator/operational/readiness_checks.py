@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from datetime import datetime
+from typing import Protocol
 from uuid import UUID
 
 from orchestrator.config.models import RuntimeConfig
@@ -11,13 +12,36 @@ from orchestrator.contracts.security import IdentitySnapshot, SecurityContext, T
 from orchestrator.contracts.system import HealthState
 from orchestrator.contracts.workers import Worker
 from orchestrator.infrastructure.events.bus import EventBus, EventDeliveryError
+from orchestrator.infrastructure.operational.postgresql.schema import schema_is_compatible
 from orchestrator.operational.contracts.common import RequirementLevel
+from orchestrator.operational.contracts.common import SchemaCompatibilityPolicy
+from orchestrator.operational.contracts.qualification import ProbeResult, ProbeOutcome
 from orchestrator.operational.contracts.readiness import (
     ReadinessCheck,
     ReadinessCheckStatus,
     ReadinessFailureCode,
 )
 from orchestrator.operational.profiles import ProfileCatalog, ProfileCatalogLookupError
+from orchestrator.operational.ports.schema import SchemaRevisionReader
+
+
+class _ScalarResult(Protocol):
+    def scalar_one(self) -> object: ...
+
+
+class _TransactionalConnection(Protocol):
+    def begin(self) -> object: ...
+    def select_one(self) -> _ScalarResult: ...
+    def rollback(self) -> None: ...
+    def close(self) -> None: ...
+
+
+class ConnectionProbe(Protocol):
+    def connect(self) -> _TransactionalConnection: ...
+
+
+class RollbackIntegrityProbe(Protocol):
+    def run(self, *, worker_id: UUID, provider_reference: str) -> ProbeResult: ...
 
 
 def _check(
@@ -169,3 +193,70 @@ def evaluate_safely(
             failure_code=ReadinessFailureCode.CHECK_EXECUTION_FAILED,
             evidence=(),
         )
+
+
+def database_connectivity_check(
+    probe: ConnectionProbe,
+    now: datetime,
+) -> ReadinessCheck:
+    connection: _TransactionalConnection | None = None
+    transaction_started = False
+    read_succeeded = False
+    failed = False
+    try:
+        connection = probe.connect()
+        connection.begin()
+        transaction_started = True
+        read_succeeded = connection.select_one().scalar_one() == 1
+    except Exception:
+        failed = True
+    finally:
+        if connection is not None:
+            if transaction_started:
+                try:
+                    connection.rollback()
+                except Exception:
+                    failed = True
+            try:
+                connection.close()
+            except Exception:
+                failed = True
+    if failed or not read_succeeded:
+        return _failure("database_connectivity", now, ReadinessFailureCode.DATABASE_UNREACHABLE)
+    return _check("database_connectivity", ReadinessCheckStatus.PASS, now)
+
+
+def database_schema_check(
+    reader: SchemaRevisionReader,
+    required: str,
+    policy: SchemaCompatibilityPolicy,
+    now: datetime,
+) -> ReadinessCheck:
+    try:
+        current = reader.current_revision()
+        compatible = schema_is_compatible(required, current, policy)
+    except Exception:
+        compatible = False
+    if not compatible:
+        return _failure("database_schema", now, ReadinessFailureCode.SCHEMA_INCOMPATIBLE)
+    return _check("database_schema", ReadinessCheckStatus.PASS, now)
+
+
+def persistence_integrity_check(
+    probe: RollbackIntegrityProbe,
+    worker_id: UUID,
+    provider_reference: str,
+    now: datetime,
+) -> ReadinessCheck:
+    try:
+        result = probe.run(worker_id=worker_id, provider_reference=provider_reference)
+        passed = result.outcome is ProbeOutcome.PASS
+    except Exception:
+        passed = False
+    if not passed:
+        return _failure(
+            "persistence_integrity",
+            now,
+            ReadinessFailureCode.PERSISTENCE_INTEGRITY_FAILED,
+        )
+    return _check("persistence_integrity", ReadinessCheckStatus.PASS, now)
