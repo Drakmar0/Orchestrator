@@ -997,26 +997,34 @@ class SqlReadinessRepository:
         return evaluation
 
     def add_report(self, report: OperationalReadinessReport) -> None:
+        mapped = _map_to_row(
+            _READINESS_REPORT_MAPPING_FAILED,
+            OperationalReadinessReportMapper.to_row,
+            report,
+        )[0]
+        inserted = _execute_rowcount(
+            _READINESS_REPORT_WRITE_FAILED,
+            self._session,
+            pg_insert(OperationalReadinessReportRow)
+            .values(
+                **{
+                    column.name: getattr(mapped, column.name)
+                    for column in OperationalReadinessReportRow.__table__.columns
+                },
+            )
+            .on_conflict_do_nothing(),
+        )
+        if inserted == 1:
+            return
         row = _fetch_row(
             _READINESS_REPORT_READ_FAILED,
             self._session,
             _readiness_report_by_id(report.report_id),
         )
-        if row is not None:
-            persisted = _map_to_row(
-                _READINESS_REPORT_MAPPING_FAILED,
-                OperationalReadinessReportMapper.to_row,
-                report,
-            )[0]
-            if _row_values(row) != _row_values(persisted):
-                raise AppendOnlyConflictError(_READINESS_REPORT_CONTENT_CONFLICT)
-            return
-        mapped = _map_to_row(
-            _READINESS_REPORT_MAPPING_FAILED,
-            OperationalReadinessReportMapper.to_row,
-            report,
-        )
-        _add_row(_READINESS_REPORT_WRITE_FAILED, self._session, mapped[0])
+        if row is None:
+            raise OperationalPersistenceError(_READINESS_REPORT_READ_FAILED) from None
+        if _row_values(row) != _row_values(mapped):
+            raise AppendOnlyConflictError(_READINESS_REPORT_CONTENT_CONFLICT)
 
     def add_checks(
         self,

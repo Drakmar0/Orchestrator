@@ -2576,12 +2576,17 @@ def test_readiness_report_owns_evidence_and_checks_require_explicit_report_id(
     repository.add_checks(REPORT.report_id, REPORT.checks)
 
     session = repository._session
-    report_rows = [
-        row for row in session.added if isinstance(row, OperationalReadinessReportRow)
+    report_inserts = [
+        statement
+        for statement in session.inserted
+        if statement.table.name == "readiness_reports"
     ]
-    assert len(report_rows) == 1
-    assert report_rows[0].report_id == REPORT.report_id
-    assert report_rows[0].evidence == (
+    assert len(report_inserts) == 1
+    report_parameters = report_inserts[0].compile(
+        dialect=postgresql.dialect(),
+    ).params
+    assert report_parameters["report_id"] == REPORT.report_id
+    assert report_parameters["evidence"] == (
         OperationalReadinessReportMapper.to_row(REPORT)[0].evidence
     )
     check_rows = [row for row in session.added if isinstance(row, ReadinessCheckRow)]
@@ -2597,10 +2602,13 @@ def test_readiness_report_owns_evidence_and_checks_require_explicit_report_id(
 def test_readiness_add_report_append_only_retry_matrix() -> None:
     new_session = RecordingSession()
     readiness_repository(new_session).add_report(REPORT)
-    assert [row.report_id for row in new_session.added] == [REPORT.report_id]
+    assert new_session.added == []
+    assert [statement.table.name for statement in new_session.inserted] == [
+        "readiness_reports",
+    ]
 
     persisted = OperationalReadinessReportMapper.to_row(REPORT)[0]
-    identical_session = RecordingSession(scalar_results=(persisted,))
+    identical_session = RecordingSession(scalar_results=(persisted,), rowcount=0)
     persisted_before = row_values(persisted)
     readiness_repository(identical_session).add_report(REPORT)
     assert identical_session.added == []
@@ -2609,13 +2617,29 @@ def test_readiness_add_report_append_only_retry_matrix() -> None:
     divergent_report = REPORT.model_copy(
         update={"warnings": ("configuration_integrity",)},
     )
-    divergent_session = RecordingSession(scalar_results=(persisted,))
+    divergent_session = RecordingSession(scalar_results=(persisted,), rowcount=0)
     with pytest.raises(AppendOnlyConflictError) as captured:
         readiness_repository(divergent_session).add_report(divergent_report)
 
     assert str(captured.value) == "readiness report content conflict"
     assert divergent_session.added == []
     assert row_values(persisted) == persisted_before
+
+
+def test_readiness_add_report_uses_conflict_safe_insert_before_read() -> None:
+    session = RecordingSession()
+
+    readiness_repository(session).add_report(REPORT)
+
+    assert session.scalar_statements == []
+    assert session.added == []
+    assert len(session.inserted) == 1
+    insert = session.inserted[0]
+    assert insert.table.name == "readiness_reports"
+    assert "ON CONFLICT DO NOTHING" in str(
+        insert.compile(dialect=postgresql.dialect()),
+    )
+    assert session.commits == 0
 
 
 def test_readiness_add_checks_append_only_retry_matrix_per_check() -> None:
@@ -3833,6 +3857,7 @@ def test_append_only_guard_holds_for_every_task12_append_operation(
         "capability-assessment",
         "qualification-assessment",
         "qualification-results",
+        "readiness-report",
         "operational-audit",
     }
     new_session = RecordingSession(scalar_results=(None,))
