@@ -383,6 +383,84 @@ def test_commit_failure_rolls_back_closes_and_raises_sanitized_error() -> None:
     assert captured.value.__suppress_context__ is True
 
 
+@pytest.mark.parametrize("explicit", (False, True))
+def test_rollback_failure_is_sanitized_and_still_closes_once(explicit: bool) -> None:
+    class FailingRollbackSession(RecordingSession):
+        def rollback(self) -> None:
+            super().rollback()
+            raise RuntimeError(DRIVER_TEXT)
+
+    session = FailingRollbackSession()
+    with pytest.raises(OperationalPersistenceError) as captured:
+        with unit_of_work(session_factory(session)) as uow:
+            if explicit:
+                uow.rollback()
+
+    assert str(captured.value) == "operational transaction rollback failed"
+    assert DRIVER_TEXT not in str(captured.value)
+    assert captured.value.__cause__ is None
+    assert captured.value.__suppress_context__ is True
+    assert session.rollbacks == 1
+    assert session.commits == 0
+    assert session.closes == 1
+
+
+def test_commit_failure_remains_primary_if_rollback_also_fails() -> None:
+    class FailingSession(RecordingSession):
+        def rollback(self) -> None:
+            super().rollback()
+            raise RuntimeError(DRIVER_TEXT)
+
+    session = FailingSession(commit_failure=RuntimeError(DRIVER_TEXT))
+    with pytest.raises(OperationalPersistenceError) as captured:
+        with unit_of_work(session_factory(session)) as uow:
+            uow.commit()
+
+    assert str(captured.value) == "operational transaction commit failed"
+    assert captured.value.__cause__ is None
+    assert captured.value.__suppress_context__ is True
+    assert session.commits == 1
+    assert session.rollbacks == 1
+    assert session.closes == 1
+
+
+def test_body_exception_remains_primary_if_cleanup_fails() -> None:
+    class FailingCleanupSession(RecordingSession):
+        def rollback(self) -> None:
+            super().rollback()
+            raise RuntimeError(DRIVER_TEXT)
+
+        def close(self) -> None:
+            super().close()
+            raise RuntimeError(DRIVER_TEXT)
+
+    session = FailingCleanupSession()
+    with pytest.raises(ValueError, match="domain failure"):
+        with unit_of_work(session_factory(session)):
+            raise ValueError("domain failure")
+
+    assert session.rollbacks == 1
+    assert session.closes == 1
+
+
+def test_close_failure_is_sanitized_after_successful_rollback() -> None:
+    class FailingCloseSession(RecordingSession):
+        def close(self) -> None:
+            super().close()
+            raise RuntimeError(DRIVER_TEXT)
+
+    session = FailingCloseSession()
+    with pytest.raises(OperationalPersistenceError) as captured:
+        with unit_of_work(session_factory(session)):
+            pass
+
+    assert str(captured.value) == "operational transaction close failed"
+    assert captured.value.__cause__ is None
+    assert captured.value.__suppress_context__ is True
+    assert session.rollbacks == 1
+    assert session.closes == 1
+
+
 def test_each_factory_invocation_uses_a_distinct_session() -> None:
     factory = RecordingSessionFactory((RecordingSession(), RecordingSession()))
     make_unit_of_work = unit_of_work_factory(factory)

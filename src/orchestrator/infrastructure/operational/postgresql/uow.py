@@ -36,6 +36,8 @@ from orchestrator.infrastructure.operational.postgresql.repositories import (
 from orchestrator.operational.ports.persistence import OperationalPersistenceError
 
 _COMMIT_FAILED = "operational transaction commit failed"
+_ROLLBACK_FAILED = "operational transaction rollback failed"
+_CLOSE_FAILED = "operational transaction close failed"
 
 
 class SqlAlchemyOperationalUnitOfWork:
@@ -74,10 +76,20 @@ class SqlAlchemyOperationalUnitOfWork:
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
     ) -> None:
-        del exc_type, exc_val, exc_tb  # never suppress the caller's exception
+        del exc_type, exc_tb  # never suppress the caller's exception
+        cleanup_error: OperationalPersistenceError | None = None
         if not self._committed and not self._rolled_back:
-            self._rollback()
-        self._close()
+            try:
+                self._rollback()
+            except OperationalPersistenceError as error:
+                cleanup_error = error
+        try:
+            self._close()
+        except OperationalPersistenceError as error:
+            if cleanup_error is None:
+                cleanup_error = error
+        if exc_val is None and cleanup_error is not None:
+            raise cleanup_error from None
 
     def commit(self) -> None:
         """Attempt exactly one commit of the shared transaction.
@@ -92,7 +104,10 @@ class SqlAlchemyOperationalUnitOfWork:
         except OperationalPersistenceError:
             raise
         except Exception:
-            self._rollback()
+            try:
+                self._rollback()
+            except OperationalPersistenceError:
+                pass  # The failed commit remains the primary public error.
             raise OperationalPersistenceError(_COMMIT_FAILED) from None
         self._committed = True
 
@@ -105,13 +120,19 @@ class SqlAlchemyOperationalUnitOfWork:
             return
         try:
             self._session.rollback()
+        except Exception:
+            raise OperationalPersistenceError(_ROLLBACK_FAILED) from None
         finally:
             self._rolled_back = True
 
     def _close(self) -> None:
         if self._session is not None:
-            self._session.close()
-            self._session = None
+            try:
+                self._session.close()
+            except Exception:
+                raise OperationalPersistenceError(_CLOSE_FAILED) from None
+            finally:
+                self._session = None
 
 
 class SqlAlchemyOperationalUnitOfWorkFactory:
