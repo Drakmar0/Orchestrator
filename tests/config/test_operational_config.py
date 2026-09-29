@@ -231,14 +231,21 @@ def test_required_revision_is_obligatory() -> None:
         "",
         "0001 v01c operational core",
         "0001.v01c",
-        "0" * 33,
+        "0" * 65,
     ),
 )
 def test_required_revision_is_validated(required_revision: str) -> None:
     with pytest.raises(ValidationError):
         postgresql_config(required_revision=required_revision)
 
-    assert postgresql_config(required_revision="a" * 32).required_revision == "a" * 32
+
+def test_required_revision_accepts_the_version_column_limit() -> None:
+    assert postgresql_config(required_revision="a" * 64).required_revision == "a" * 64
+
+
+def test_required_revision_accepts_current_operational_migration_head() -> None:
+    revision = "0003_v01c_operational_healthcheck"
+    assert postgresql_config(required_revision=revision).required_revision == revision
 
 
 def test_runtime_configuration_defaults_leave_operational_unset() -> None:

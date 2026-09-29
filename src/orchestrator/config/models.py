@@ -63,10 +63,10 @@ class PostgreSQLConfig(ContractModel):
     target: str = Field(min_length=1)
     secret: SecretReference
     # Alembic is the schema version authority; the build requires exactly one
-    # revision (default Alembic version column is VARCHAR(32)).
+    # revision. The operational healthcheck migration widens its column to 64.
     required_revision: str = Field(
         min_length=1,
-        max_length=32,
+        max_length=64,
         pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]*$",
     )
 
