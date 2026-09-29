@@ -1035,32 +1035,42 @@ class SqlReadinessRepository:
             self._append_check(report_id, check)
 
     def _append_check(self, report_id: UUID, check: ReadinessCheck) -> None:
+        mapped = _map_to_row(
+            _READINESS_CHECK_MAPPING_FAILED,
+            lambda contract: ReadinessCheckMapper.to_row(
+                contract,
+                report_id=report_id,
+            ),
+            check,
+        )
+        inserted = _execute_rowcount(
+            _READINESS_CHECK_WRITE_FAILED,
+            self._session,
+            pg_insert(ReadinessCheckRow)
+            .values(
+                **{
+                    column.name: getattr(mapped, column.name)
+                    for column in ReadinessCheckRow.__table__.columns
+                },
+            )
+            .on_conflict_do_nothing(),
+        )
+        if inserted == 1:
+            return
         row = _fetch_row(
             _READINESS_CHECK_READ_FAILED,
             self._session,
             _readiness_check_by_identity(report_id, check.check_id),
         )
-        if row is not None:
-            persisted = _map_from_row(
-                _READINESS_CHECK_MAPPING_FAILED,
-                ReadinessCheckMapper.from_row,
-                row,
-            )
-            if persisted != check:
-                raise AppendOnlyConflictError(_READINESS_CHECK_CONTENT_CONFLICT)
-            return
-        _add_row(
-            _READINESS_CHECK_WRITE_FAILED,
-            self._session,
-            _map_to_row(
-                _READINESS_CHECK_MAPPING_FAILED,
-                lambda contract: ReadinessCheckMapper.to_row(
-                    contract,
-                    report_id=report_id,
-                ),
-                check,
-            ),
+        if row is None:
+            raise OperationalPersistenceError(_READINESS_CHECK_READ_FAILED) from None
+        persisted = _map_from_row(
+            _READINESS_CHECK_MAPPING_FAILED,
+            ReadinessCheckMapper.from_row,
+            row,
         )
+        if persisted != check:
+            raise AppendOnlyConflictError(_READINESS_CHECK_CONTENT_CONFLICT)
 
     def complete(
         self,

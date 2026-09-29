@@ -2589,9 +2589,20 @@ def test_readiness_report_owns_evidence_and_checks_require_explicit_report_id(
     assert report_parameters["evidence"] == (
         OperationalReadinessReportMapper.to_row(REPORT)[0].evidence
     )
-    check_rows = [row for row in session.added if isinstance(row, ReadinessCheckRow)]
-    assert {row.report_id for row in check_rows} == {REPORT.report_id}
-    assert {row.check_id for row in check_rows} == {
+    check_inserts = [
+        statement
+        for statement in session.inserted
+        if statement.table.name == "readiness_checks"
+    ]
+    assert len(check_inserts) == len(REPORT.checks)
+    check_parameters = [
+        statement.compile(dialect=postgresql.dialect()).params
+        for statement in check_inserts
+    ]
+    assert {parameters["report_id"] for parameters in check_parameters} == {
+        REPORT.report_id,
+    }
+    assert {parameters["check_id"] for parameters in check_parameters} == {
         check.check_id for check in REPORT.checks
     }
     assert not hasattr(repository, "_current_report_id")
@@ -2650,17 +2661,20 @@ def test_readiness_add_checks_append_only_retry_matrix_per_check() -> None:
         status=ReadinessCheckStatus.FAIL,
     )
 
-    new_session = RecordingSession(scalar_results=(None,))
+    new_session = RecordingSession()
     readiness_repository(new_session).add_checks(REPORT.report_id, (check,))
-    assert [row.check_id for row in new_session.added] == [check.check_id]
+    assert new_session.added == []
+    assert [statement.table.name for statement in new_session.inserted] == [
+        "readiness_checks",
+    ]
 
-    identical_session = RecordingSession(scalar_results=(persisted,))
+    identical_session = RecordingSession(scalar_results=(persisted,), rowcount=0)
     persisted_before = row_values(persisted)
     readiness_repository(identical_session).add_checks(REPORT.report_id, (check,))
     assert identical_session.added == []
     assert row_values(persisted) == persisted_before
 
-    divergent_session = RecordingSession(scalar_results=(persisted,))
+    divergent_session = RecordingSession(scalar_results=(persisted,), rowcount=0)
     with pytest.raises(AppendOnlyConflictError) as captured:
         readiness_repository(divergent_session).add_checks(
             REPORT.report_id,
@@ -2670,6 +2684,23 @@ def test_readiness_add_checks_append_only_retry_matrix_per_check() -> None:
     assert str(captured.value) == "readiness check content conflict"
     assert divergent_session.added == []
     assert row_values(persisted) == persisted_before
+
+
+def test_readiness_add_checks_uses_conflict_safe_insert_before_read() -> None:
+    check = REPORT.checks[0]
+    session = RecordingSession()
+
+    readiness_repository(session).add_checks(REPORT.report_id, (check,))
+
+    assert session.scalar_statements == []
+    assert session.added == []
+    assert len(session.inserted) == 1
+    insert = session.inserted[0]
+    assert insert.table.name == "readiness_checks"
+    assert "ON CONFLICT DO NOTHING" in str(
+        insert.compile(dialect=postgresql.dialect()),
+    )
+    assert session.commits == 0
 
 
 def test_readiness_add_checks_uses_the_explicit_mapper_with_report_id_kwarg(
@@ -3376,7 +3407,7 @@ def _malformed_capability_record_observed_at(
 ) -> tuple[RecordingSession, Callable[[], object]]:
     malformed = CapabilityRecordMapper.to_row(RECORD_A)
     malformed.observed_at = NAIVE_UTC_VIOLATION
-    session = RecordingSession(scalar_results=(malformed,))
+    session = RecordingSession(scalar_results=(malformed,), rowcount=0)
     return session, lambda: repository_for(session).require(KEY_A)
 
 
@@ -3444,7 +3475,7 @@ def _malformed_readiness_check_evidence(
 ) -> tuple[RecordingSession, Callable[[], object]]:
     malformed = ReadinessCheckMapper.to_row(REPORT.checks[0], report_id=REPORT.report_id)
     malformed.evidence = DRIVER_TEXT
-    session = RecordingSession(scalar_results=(malformed,))
+    session = RecordingSession(scalar_results=(malformed,), rowcount=0)
     return session, lambda: readiness_repository(session).add_checks(
         REPORT.report_id,
         (REPORT.checks[0],),
@@ -3858,6 +3889,7 @@ def test_append_only_guard_holds_for_every_task12_append_operation(
         "qualification-assessment",
         "qualification-results",
         "readiness-report",
+        "readiness-check",
         "operational-audit",
     }
     new_session = RecordingSession(scalar_results=(None,))
