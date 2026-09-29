@@ -626,32 +626,49 @@ def test_capability_writes_never_commit_rollback_or_flush() -> None:
 
 
 def test_capability_add_assessment_inserts_a_new_identity_once() -> None:
-    session = RecordingSession(scalar_results=(None,))
+    session = RecordingSession()
     repository_for(session).add_assessment(ASSESSMENT)
 
-    assert where_values(session.scalar_statements[0]) == {
-        "assessment_id": ASSESSMENT_ID,
-    }
-    assert len(session.added) == 1
-    assert isinstance(session.added[0], CapabilityAssessmentRow)
-    assert row_values(session.added[0]) == row_values(
-        CapabilityAssessmentMapper.to_row(ASSESSMENT),
+    assert session.scalar_statements == []
+    assert session.added == []
+    assert len(session.inserted) == 1
+    insert = session.inserted[0]
+    assert insert.table.name == "capability_assessments"
+    assert "ON CONFLICT DO NOTHING" in str(
+        insert.compile(dialect=postgresql.dialect()),
     )
-    assert statement_kinds(session) == ["select"]
+    assert statement_kinds(session) == ["insert"]
     assert session.deleted == []
+    assert session.commits == 0
+
+
+def test_capability_add_assessment_uses_conflict_safe_insert_before_read() -> None:
+    session = RecordingSession()
+
+    repository_for(session).add_assessment(ASSESSMENT)
+
+    assert session.scalar_statements == []
+    assert session.added == []
+    assert len(session.inserted) == 1
+    insert = session.inserted[0]
+    assert insert.table.name == "capability_assessments"
+    assert "ON CONFLICT DO NOTHING" in str(
+        insert.compile(dialect=postgresql.dialect()),
+    )
     assert session.commits == 0
 
 
 def test_capability_add_assessment_identical_retry_is_an_idempotent_noop() -> None:
     existing = CapabilityAssessmentMapper.to_row(ASSESSMENT)
     before = row_values(existing)
-    session = RecordingSession(scalar_results=(existing,))
+    session = RecordingSession(scalar_results=(existing,), rowcount=0)
 
     repository_for(session).add_assessment(ASSESSMENT)
 
     assert session.added == []
     assert session.deleted == []
-    assert statement_kinds(session) == ["select"]
+    assert statement_kinds(session) == ["insert", "select"]
+    assert len(session.inserted) == 1
     assert row_values(existing) == before
     assert session.commits == 0
 
@@ -661,7 +678,7 @@ def test_capability_add_assessment_canonically_equal_retry_is_an_idempotent_noop
     existing.evidence = list(reversed(existing.evidence))
     existing.provenance = list(reversed(existing.provenance))
     before = row_values(existing)
-    session = RecordingSession(scalar_results=(existing,))
+    session = RecordingSession(scalar_results=(existing,), rowcount=0)
 
     repository_for(session).add_assessment(ASSESSMENT)
 
@@ -673,7 +690,7 @@ def test_capability_add_assessment_canonically_equal_retry_is_an_idempotent_noop
 def test_capability_add_assessment_divergent_retry_raises_append_only_conflict() -> None:
     existing = CapabilityAssessmentMapper.to_row(ASSESSMENT)
     before = row_values(existing)
-    session = RecordingSession(scalar_results=(existing,))
+    session = RecordingSession(scalar_results=(existing,), rowcount=0)
 
     with pytest.raises(AppendOnlyConflictError) as captured:
         repository_for(session).add_assessment(assessment(profile_version="2"))
@@ -681,7 +698,7 @@ def test_capability_add_assessment_divergent_retry_raises_append_only_conflict()
     assert str(captured.value) == "capability assessment content conflict"
     assert session.added == []
     assert session.deleted == []
-    assert statement_kinds(session) == ["select"]
+    assert statement_kinds(session) == ["insert", "select"]
     assert row_values(existing) == before
     assert session.commits == 0
 
@@ -690,9 +707,9 @@ def test_capability_add_assessment_never_mutates_the_persisted_row() -> None:
     existing = CapabilityAssessmentMapper.to_row(ASSESSMENT)
     before = row_values(existing)
 
-    identical = RecordingSession(scalar_results=(existing,))
+    identical = RecordingSession(scalar_results=(existing,), rowcount=0)
     repository_for(identical).add_assessment(ASSESSMENT)
-    divergent = RecordingSession(scalar_results=(existing,))
+    divergent = RecordingSession(scalar_results=(existing,), rowcount=0)
     with pytest.raises(AppendOnlyConflictError):
         repository_for(divergent).add_assessment(assessment(profile_version="2"))
 
@@ -710,12 +727,14 @@ def test_capability_add_assessment_uses_the_explicit_mapper_for_a_new_identity(
     loaded: list[object] = []
     patch_mapper(monkeypatch, CapabilityAssessmentMapper, "to_row", mapped)
     patch_mapper(monkeypatch, CapabilityAssessmentMapper, "from_row", loaded)
-    session = RecordingSession(scalar_results=(None,))
+    session = RecordingSession()
 
     repository_for(session).add_assessment(ASSESSMENT)
 
     assert mapped == [ASSESSMENT]
     assert loaded == []
+    assert len(session.inserted) == 1
+    assert session.scalar_statements == []
 
 
 def test_capability_add_assessment_uses_the_explicit_mapper_for_an_existing_identity(
@@ -726,13 +745,14 @@ def test_capability_add_assessment_uses_the_explicit_mapper_for_an_existing_iden
     loaded: list[object] = []
     patch_mapper(monkeypatch, CapabilityAssessmentMapper, "to_row", mapped)
     patch_mapper(monkeypatch, CapabilityAssessmentMapper, "from_row", loaded)
-    session = RecordingSession(scalar_results=(existing,))
+    session = RecordingSession(scalar_results=(existing,), rowcount=0)
 
     repository_for(session).add_assessment(ASSESSMENT)
 
     assert loaded == [existing]
-    assert mapped == []
+    assert mapped == [ASSESSMENT]
     assert session.added == []
+    assert len(session.inserted) == 1
 
 
 @pytest.mark.parametrize(
@@ -790,7 +810,11 @@ def test_capability_add_failures_are_sanitized() -> None:
 
 
 def test_capability_add_assessment_read_failures_are_sanitized() -> None:
-    session = RecordingSession(failure=RuntimeError(DRIVER_TEXT))
+    session = RecordingSession(
+        rowcount=0,
+        failure=RuntimeError(DRIVER_TEXT),
+        failure_methods=("scalar",),
+    )
     with pytest.raises(OperationalPersistenceError) as captured:
         repository_for(session).add_assessment(ASSESSMENT)
 
@@ -800,9 +824,8 @@ def test_capability_add_assessment_read_failures_are_sanitized() -> None:
 
 def test_capability_add_assessment_write_failures_are_sanitized() -> None:
     session = RecordingSession(
-        scalar_results=(None,),
         failure=RuntimeError(DRIVER_TEXT),
-        failure_methods=("add",),
+        failure_methods=("execute",),
     )
     with pytest.raises(OperationalPersistenceError) as captured:
         repository_for(session).add_assessment(ASSESSMENT)
@@ -885,7 +908,7 @@ def test_capability_assessment_mapping_failures_are_sanitized(
 def test_capability_persisted_assessment_mapping_failures_are_sanitized() -> None:
     malformed = CapabilityAssessmentMapper.to_row(ASSESSMENT)
     malformed.evidence = DRIVER_TEXT
-    session = RecordingSession(scalar_results=(malformed,))
+    session = RecordingSession(scalar_results=(malformed,), rowcount=0)
 
     with pytest.raises(OperationalPersistenceError) as captured:
         repository_for(session).add_assessment(ASSESSMENT)
@@ -3278,7 +3301,7 @@ def _malformed_capability_assessment_probe_ids(
 ) -> tuple[RecordingSession, Callable[[], object]]:
     malformed = CapabilityAssessmentMapper.to_row(ASSESSMENT)
     malformed.probe_result_ids = [DRIVER_TEXT]
-    session = RecordingSession(scalar_results=(malformed,))
+    session = RecordingSession(scalar_results=(malformed,), rowcount=0)
     return session, lambda: repository_for(session).add_assessment(ASSESSMENT)
 
 
@@ -3747,11 +3770,14 @@ def test_append_only_guard_holds_for_every_task12_append_operation(
     persisted_row: Callable[[], object],
     conflict_message: str,
 ) -> None:
-    is_audit = name == "operational-audit"
+    uses_conflict_safe_insert = name in {
+        "capability-assessment",
+        "operational-audit",
+    }
     new_session = RecordingSession(scalar_results=(None,))
     insert_new(new_session)
 
-    if is_audit:
+    if uses_conflict_safe_insert:
         assert new_session.added == [], name
         assert len(new_session.inserted) == 1, name
         assert "ON CONFLICT DO NOTHING" in str(
@@ -3768,7 +3794,7 @@ def test_append_only_guard_holds_for_every_task12_append_operation(
 
     retry_session = RecordingSession(
         scalar_results=(persisted,),
-        rowcount=0 if is_audit else 1,
+        rowcount=0 if uses_conflict_safe_insert else 1,
     )
     retry_identical(retry_session)
 
@@ -3779,7 +3805,7 @@ def test_append_only_guard_holds_for_every_task12_append_operation(
 
     divergent_session = RecordingSession(
         scalar_results=(persisted,),
-        rowcount=0 if is_audit else 1,
+        rowcount=0 if uses_conflict_safe_insert else 1,
     )
     with pytest.raises(AppendOnlyConflictError) as captured:
         retry_divergent(divergent_session)

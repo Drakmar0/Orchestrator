@@ -372,29 +372,39 @@ class SqlCapabilityRepository:
         return record.model_copy(update={"revision": expected_revision + 1})
 
     def add_assessment(self, assessment: CapabilityAssessment) -> None:
+        mapped = _map_to_row(
+            _ASSESSMENT_MAPPING_FAILED,
+            CapabilityAssessmentMapper.to_row,
+            assessment,
+        )
+        inserted = _execute_rowcount(
+            _ASSESSMENT_WRITE_FAILED,
+            self._session,
+            pg_insert(CapabilityAssessmentRow)
+            .values(
+                **{
+                    column.name: getattr(mapped, column.name)
+                    for column in CapabilityAssessmentRow.__table__.columns
+                },
+            )
+            .on_conflict_do_nothing(),
+        )
+        if inserted == 1:
+            return
         row = _fetch_row(
             _ASSESSMENT_READ_FAILED,
             self._session,
             _assessment_by_id(assessment.assessment_id),
         )
-        if row is not None:
-            persisted = _map_from_row(
-                _ASSESSMENT_MAPPING_FAILED,
-                CapabilityAssessmentMapper.from_row,
-                row,
-            )
-            if persisted != assessment:
-                raise AppendOnlyConflictError(_ASSESSMENT_CONTENT_CONFLICT)
-            return
-        _add_row(
-            _ASSESSMENT_WRITE_FAILED,
-            self._session,
-            _map_to_row(
-                _ASSESSMENT_MAPPING_FAILED,
-                CapabilityAssessmentMapper.to_row,
-                assessment,
-            ),
+        if row is None:
+            raise OperationalPersistenceError(_ASSESSMENT_READ_FAILED) from None
+        persisted = _map_from_row(
+            _ASSESSMENT_MAPPING_FAILED,
+            CapabilityAssessmentMapper.from_row,
+            row,
         )
+        if persisted != assessment:
+            raise AppendOnlyConflictError(_ASSESSMENT_CONTENT_CONFLICT)
 
     def _require(
         self,
