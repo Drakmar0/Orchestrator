@@ -1236,31 +1236,39 @@ class SqlReadyGateRepository:
         self._session = session
 
     def add_decision(self, decision: ReadyGateDecision) -> None:
+        mapped = _map_to_row(
+            _READY_GATE_DECISION_MAPPING_FAILED,
+            ReadyGateDecisionMapper.to_row,
+            decision,
+        )
+        inserted = _execute_rowcount(
+            _READY_GATE_DECISION_WRITE_FAILED,
+            self._session,
+            pg_insert(ReadyGateDecisionRow)
+            .values(
+                **{
+                    column.name: getattr(mapped, column.name)
+                    for column in ReadyGateDecisionRow.__table__.columns
+                },
+            )
+            .on_conflict_do_nothing(),
+        )
+        if inserted == 1:
+            return
         row = _fetch_row(
             _READY_GATE_DECISION_READ_FAILED,
             self._session,
             _ready_gate_decision_by_id(decision.decision_id),
         )
-        if row is not None:
-            persisted = _map_from_row(
-                _READY_GATE_DECISION_MAPPING_FAILED,
-                ReadyGateDecisionMapper.from_row,
-                row,
-            )
-            if persisted != decision:
-                raise AppendOnlyConflictError(
-                    _READY_GATE_DECISION_CONTENT_CONFLICT,
-                )
-            return
-        _add_row(
-            _READY_GATE_DECISION_WRITE_FAILED,
-            self._session,
-            _map_to_row(
-                _READY_GATE_DECISION_MAPPING_FAILED,
-                ReadyGateDecisionMapper.to_row,
-                decision,
-            ),
+        if row is None:
+            raise OperationalPersistenceError(_READY_GATE_DECISION_READ_FAILED) from None
+        persisted = _map_from_row(
+            _READY_GATE_DECISION_MAPPING_FAILED,
+            ReadyGateDecisionMapper.from_row,
+            row,
         )
+        if persisted != decision:
+            raise AppendOnlyConflictError(_READY_GATE_DECISION_CONTENT_CONFLICT)
 
     def get_decision(self, decision_id: UUID) -> ReadyGateDecision | None:
         row = _fetch_row(

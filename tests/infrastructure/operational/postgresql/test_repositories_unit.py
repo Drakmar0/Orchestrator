@@ -2805,12 +2805,15 @@ def transition_record(
     )
 
 def test_ready_gate_add_decision_append_only_retry_matrix() -> None:
-    new_session = RecordingSession(scalar_results=(None,))
+    new_session = RecordingSession()
     ready_gate_repository(new_session).add_decision(gate_decision())
-    assert [row.decision_id for row in new_session.added] == [DECISION_ID]
+    assert new_session.added == []
+    assert [statement.table.name for statement in new_session.inserted] == [
+        "ready_gate_decisions",
+    ]
 
     persisted = ReadyGateDecisionMapper.to_row(gate_decision())
-    identical_session = RecordingSession(scalar_results=(persisted,))
+    identical_session = RecordingSession(scalar_results=(persisted,), rowcount=0)
     persisted_before = row_values(persisted)
     ready_gate_repository(identical_session).add_decision(gate_decision())
     assert identical_session.added == []
@@ -2822,7 +2825,7 @@ def test_ready_gate_add_decision_append_only_retry_matrix() -> None:
             "reason_codes": (GateDenialCode.REPORT_EXPIRED,),
         },
     )
-    divergent_session = RecordingSession(scalar_results=(persisted,))
+    divergent_session = RecordingSession(scalar_results=(persisted,), rowcount=0)
     with pytest.raises(AppendOnlyConflictError) as captured:
         ready_gate_repository(divergent_session).add_decision(divergent)
 
@@ -2839,7 +2842,7 @@ def test_ready_gate_add_decision_uses_the_explicit_mapper_for_a_new_identity(
     loaded: list[object] = []
     patch_mapper(monkeypatch, ReadyGateDecisionMapper, "to_row", mapped)
     patch_mapper(monkeypatch, ReadyGateDecisionMapper, "from_row", loaded)
-    session = RecordingSession(scalar_results=(None,))
+    session = RecordingSession()
 
     ready_gate_repository(session).add_decision(gate_decision())
 
@@ -2855,12 +2858,12 @@ def test_ready_gate_add_decision_uses_the_explicit_mapper_for_an_existing_identi
     loaded: list[object] = []
     patch_mapper(monkeypatch, ReadyGateDecisionMapper, "to_row", mapped)
     patch_mapper(monkeypatch, ReadyGateDecisionMapper, "from_row", loaded)
-    session = RecordingSession(scalar_results=(existing,))
+    session = RecordingSession(scalar_results=(existing,), rowcount=0)
 
     ready_gate_repository(session).add_decision(gate_decision())
 
     assert loaded == [existing]
-    assert mapped == []
+    assert mapped == [gate_decision()]
     assert session.added == []
 
 
@@ -2889,20 +2892,31 @@ def ready_gate_repository(session: RecordingSession) -> object:
 
 
 def test_ready_gate_add_decision_inserts_a_new_identity_once() -> None:
-    session = RecordingSession(scalar_results=(None,))
+    session = RecordingSession()
     ready_gate_repository(session).add_decision(gate_decision())
 
-    assert where_values(session.scalar_statements[0]) == {
-        "decision_id": DECISION_ID,
-    }
-    assert len(session.added) == 1
-    assert isinstance(session.added[0], ReadyGateDecisionRow)
-    assert row_values(session.added[0]) == row_values(
-        ReadyGateDecisionMapper.to_row(gate_decision()),
-    )
-    assert statement_kinds(session) == ["select"]
+    assert session.added == []
+    assert len(session.inserted) == 1
+    assert session.inserted[0].table.name == "ready_gate_decisions"
+    assert statement_kinds(session) == ["insert"]
     assert session.deleted == []
     assert_no_transaction_control(session)
+
+
+def test_ready_gate_add_decision_uses_conflict_safe_insert_before_read() -> None:
+    session = RecordingSession()
+
+    ready_gate_repository(session).add_decision(gate_decision())
+
+    assert session.scalar_statements == []
+    assert session.added == []
+    assert len(session.inserted) == 1
+    insert = session.inserted[0]
+    assert insert.table.name == "ready_gate_decisions"
+    assert "ON CONFLICT DO NOTHING" in str(
+        insert.compile(dialect=postgresql.dialect()),
+    )
+    assert session.commits == 0
 
 def test_ready_gate_add_transition_persists_the_mapped_row_and_returns_the_contract() -> None:
     record = transition_record()
@@ -3888,6 +3902,7 @@ def test_append_only_guard_holds_for_every_task12_append_operation(
         "capability-assessment",
         "qualification-assessment",
         "qualification-results",
+        "ready-gate-decision",
         "readiness-report",
         "readiness-check",
         "operational-audit",
