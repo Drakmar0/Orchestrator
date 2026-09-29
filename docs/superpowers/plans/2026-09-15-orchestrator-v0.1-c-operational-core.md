@@ -1707,6 +1707,8 @@ git commit -m "feat: qualify local storage safely"
 
 Task 19 owns the missing schema prerequisite and is split into a forward-schema phase, probe phase and read-only closure. Task 10 remains closed and its committed migrations are never rewritten. The actual Alembic head before Task 19 is `0002_v01c_readiness_claim_locks`; the new revision is `0003_v01c_operational_healthcheck` with that exact `down_revision`.
 
+The new revision ID is 33 characters, so the forward migration widens Alembic's version column to `VARCHAR(64)`. `PostgreSQLConfig.required_revision` must accept the exact current head and other valid revision IDs up to 64 characters while retaining its credential-free target and identifier validation. Correct the earlier 32-character config/test bound in its owning Task 1 files as a separate regression fix before the Task 31 gate closes.
+
 **Phase A files:**
 - Modify: `src/orchestrator/infrastructure/operational/postgresql/models.py`
 - Modify: `tests/infrastructure/operational/postgresql/test_mappers.py`
