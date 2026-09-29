@@ -694,29 +694,39 @@ class SqlQualificationRepository:
         return completed
 
     def _append_probe_result(self, result: ProbeResult) -> None:
+        mapped = _map_to_row(
+            _PROBE_RESULT_MAPPING_FAILED,
+            ProbeResultMapper.to_row,
+            result,
+        )
+        inserted = _execute_rowcount(
+            _PROBE_RESULT_WRITE_FAILED,
+            self._session,
+            pg_insert(ProbeResultRow)
+            .values(
+                **{
+                    column.name: getattr(mapped, column.name)
+                    for column in ProbeResultRow.__table__.columns
+                },
+            )
+            .on_conflict_do_nothing(),
+        )
+        if inserted == 1:
+            return
         row = _fetch_row(
             _PROBE_RESULT_READ_FAILED,
             self._session,
             _probe_result_by_id(result.probe_result_id),
         )
-        if row is not None:
-            persisted = _map_from_row(
-                _PROBE_RESULT_MAPPING_FAILED,
-                ProbeResultMapper.from_row,
-                row,
-            )
-            if persisted != result:
-                raise AppendOnlyConflictError(_PROBE_RESULT_CONTENT_CONFLICT)
-            return
-        _add_row(
-            _PROBE_RESULT_WRITE_FAILED,
-            self._session,
-            _map_to_row(
-                _PROBE_RESULT_MAPPING_FAILED,
-                ProbeResultMapper.to_row,
-                result,
-            ),
+        if row is None:
+            raise OperationalPersistenceError(_PROBE_RESULT_READ_FAILED) from None
+        persisted = _map_from_row(
+            _PROBE_RESULT_MAPPING_FAILED,
+            ProbeResultMapper.from_row,
+            row,
         )
+        if persisted != result:
+            raise AppendOnlyConflictError(_PROBE_RESULT_CONTENT_CONFLICT)
 
 _ACTIVE_READINESS_STATUSES = frozenset(
     {

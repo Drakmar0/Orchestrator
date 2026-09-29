@@ -269,6 +269,7 @@ class RecordingSession:
         scalar_results: tuple[object | None, ...] = (),
         scalars_results: tuple[object, ...] = (),
         rowcount: int = 1,
+        rowcounts: tuple[int, ...] = (),
         failure: Exception | None = None,
         failure_methods: tuple[str, ...] = (
             "scalar",
@@ -281,6 +282,7 @@ class RecordingSession:
         self.scalar_results = list(scalar_results)
         self.scalars_results = scalars_results
         self.rowcount = rowcount
+        self.rowcounts = list(rowcounts)
         self.failure = failure
         self.failure_methods = failure_methods
         self.statements: list[object] = []
@@ -312,7 +314,8 @@ class RecordingSession:
         if getattr(statement, "is_insert", False):
             self.inserted.append(statement)
         self._record("execute", statement)
-        return FakeResult(self.rowcount)
+        rowcount = self.rowcounts.pop(0) if self.rowcounts else self.rowcount
+        return FakeResult(rowcount)
 
     def add(self, instance: object) -> None:
         if self.failure is not None and "add" in self.failure_methods:
@@ -1654,37 +1657,60 @@ def test_require_owned_live_run_for_update_accepts_only_a_live_active_run(
 def test_add_results_inserts_every_new_probe_result_once() -> None:
     first = probe_result(PROBE_RESULT_ID_A)
     second = probe_result(PROBE_RESULT_ID_B, probe_id="python.version")
-    session = RecordingSession(scalar_results=(None, None))
+    session = RecordingSession()
 
     assert qualification_repository(session).add_results((first, second)) is None
 
-    assert [row_values(row) for row in session.added] == [
-        row_values(ProbeResultMapper.to_row(first)),
-        row_values(ProbeResultMapper.to_row(second)),
+    assert session.added == []
+    assert [statement.table.name for statement in session.inserted] == [
+        "probe_results",
+        "probe_results",
     ]
-    assert statement_kinds(session) == ["select", "select"]
+    assert all(
+        "ON CONFLICT DO NOTHING" in str(
+            statement.compile(dialect=postgresql.dialect()),
+        )
+        for statement in session.inserted
+    )
+    assert statement_kinds(session) == ["insert", "insert"]
     assert session.deleted == []
     assert_no_transaction_control(session)
+
+
+def test_add_results_uses_conflict_safe_insert_before_read() -> None:
+    session = RecordingSession()
+
+    qualification_repository(session).add_results((probe_result(),))
+
+    assert session.scalar_statements == []
+    assert session.added == []
+    assert len(session.inserted) == 1
+    insert = session.inserted[0]
+    assert insert.table.name == "probe_results"
+    assert "ON CONFLICT DO NOTHING" in str(
+        insert.compile(dialect=postgresql.dialect()),
+    )
+    assert session.commits == 0
 
 
 def test_add_results_identical_retry_is_an_idempotent_noop() -> None:
     persisted = ProbeResultMapper.to_row(probe_result())
     persisted_before = row_values(persisted)
-    session = RecordingSession(scalar_results=(persisted,))
+    session = RecordingSession(scalar_results=(persisted,), rowcount=0)
 
     assert qualification_repository(session).add_results((probe_result(),)) is None
 
     assert session.added == []
     assert session.deleted == []
     assert row_values(persisted) == persisted_before
-    assert statement_kinds(session) == ["select"]
+    assert statement_kinds(session) == ["insert", "select"]
 
 
 def test_add_results_canonically_equal_retry_is_an_idempotent_noop() -> None:
     persisted = ProbeResultMapper.to_row(probe_result())
     persisted.evidence = list(reversed(list(persisted.evidence)))
     persisted_before = row_values(persisted)
-    session = RecordingSession(scalar_results=(persisted,))
+    session = RecordingSession(scalar_results=(persisted,), rowcount=0)
 
     assert qualification_repository(session).add_results((probe_result(),)) is None
 
@@ -1699,7 +1725,7 @@ def test_add_results_divergent_retry_raises_without_mutating_the_persisted_row(
         probe_result(outcome=ProbeOutcome.FAIL, normalized_value="3.13"),
     )
     persisted_before = row_values(persisted)
-    session = RecordingSession(scalar_results=(persisted,))
+    session = RecordingSession(scalar_results=(persisted,), rowcount=0)
 
     with pytest.raises(AppendOnlyConflictError) as captured:
         qualification_repository(session).add_results((probe_result(),))
@@ -1708,20 +1734,23 @@ def test_add_results_divergent_retry_raises_without_mutating_the_persisted_row(
     assert session.added == []
     assert session.deleted == []
     assert row_values(persisted) == persisted_before
-    assert statement_kinds(session) == ["select"]
+    assert statement_kinds(session) == ["insert", "select"]
 
 
 def test_add_results_applies_the_matrix_to_every_identity_in_the_tuple() -> None:
     new_result = probe_result(PROBE_RESULT_ID_A)
     identical = probe_result(PROBE_RESULT_ID_B, probe_id="python.version")
     persisted_identical = ProbeResultMapper.to_row(identical)
-    session = RecordingSession(scalar_results=(None, persisted_identical))
+    session = RecordingSession(
+        scalar_results=(persisted_identical,),
+        rowcounts=(1, 0),
+    )
 
     qualification_repository(session).add_results((new_result, identical))
 
-    assert [row_values(row) for row in session.added] == [
-        row_values(ProbeResultMapper.to_row(new_result)),
-    ]
+    assert session.added == []
+    assert len(session.inserted) == 2
+    assert statement_kinds(session) == ["insert", "insert", "select"]
 
     divergent_identical = ProbeResultMapper.to_row(identical)
     divergent = probe_result(
@@ -1732,6 +1761,7 @@ def test_add_results_applies_the_matrix_to_every_identity_in_the_tuple() -> None
     divergent_before = row_values(divergent_identical)
     failing_session = RecordingSession(
         scalar_results=(persisted_identical, divergent_identical),
+        rowcount=0,
     )
 
     with pytest.raises(AppendOnlyConflictError) as captured:
@@ -1742,7 +1772,12 @@ def test_add_results_applies_the_matrix_to_every_identity_in_the_tuple() -> None
     assert str(captured.value) == "probe result content conflict"
     assert failing_session.added == []
     assert row_values(divergent_identical) == divergent_before
-    assert statement_kinds(failing_session) == ["select", "select"]
+    assert statement_kinds(failing_session) == [
+        "insert",
+        "select",
+        "insert",
+        "select",
+    ]
 
 
 def test_add_results_uses_the_explicit_probe_result_mapper(
@@ -1754,12 +1789,15 @@ def test_add_results_uses_the_explicit_probe_result_mapper(
     loaded: list[object] = []
     patch_mapper(monkeypatch, ProbeResultMapper, "to_row", mapped)
     patch_mapper(monkeypatch, ProbeResultMapper, "from_row", loaded)
-    session = RecordingSession(scalar_results=(None, persisted))
+    session = RecordingSession(
+        scalar_results=(persisted,),
+        rowcounts=(1, 0),
+    )
 
     qualification_repository(session).add_results((result,))
     qualification_repository(session).add_results((result,))
 
-    assert mapped == [result]
+    assert mapped == [result, result]
     assert loaded == [persisted]
 
 
@@ -2137,25 +2175,26 @@ def test_qualification_ownership_mapping_failures_are_sanitized() -> None:
 
 
 def test_qualification_probe_result_failures_are_sanitized() -> None:
-    read_session = RecordingSession(failure=RuntimeError(DRIVER_TEXT))
+    write_session = RecordingSession(failure=RuntimeError(DRIVER_TEXT))
 
     with pytest.raises(OperationalPersistenceError) as captured:
-        qualification_repository(read_session).add_results((probe_result(),))
-
-    assert str(captured.value) == "probe result read failed"
-    assert_error_is_sanitized(captured.value)
-
-    write_session = RecordingSession(
-        scalar_results=(None,),
-        failure=RuntimeError(DRIVER_TEXT),
-        failure_methods=("add",),
-    )
-
-    with pytest.raises(OperationalPersistenceError) as captured_write:
         qualification_repository(write_session).add_results((probe_result(),))
 
-    assert str(captured_write.value) == "probe result write failed"
-    assert_error_is_sanitized(captured_write.value)
+    assert str(captured.value) == "probe result write failed"
+    assert_error_is_sanitized(captured.value)
+
+    read_session = RecordingSession(
+        scalar_results=(None,),
+        rowcount=0,
+        failure=RuntimeError(DRIVER_TEXT),
+        failure_methods=("scalar",),
+    )
+
+    with pytest.raises(OperationalPersistenceError) as captured_read:
+        qualification_repository(read_session).add_results((probe_result(),))
+
+    assert str(captured_read.value) == "probe result read failed"
+    assert_error_is_sanitized(captured_read.value)
     assert write_session.added == []
 
 
@@ -3319,7 +3358,7 @@ def _malformed_probe_result_outcome(
 ) -> tuple[RecordingSession, Callable[[], object]]:
     malformed = ProbeResultMapper.to_row(probe_result())
     malformed.outcome = DRIVER_TEXT
-    session = RecordingSession(scalar_results=(malformed,))
+    session = RecordingSession(scalar_results=(malformed,), rowcount=0)
     return session, lambda: qualification_repository(session).add_results(
         (probe_result(),),
     )
@@ -3772,6 +3811,7 @@ def test_append_only_guard_holds_for_every_task12_append_operation(
 ) -> None:
     uses_conflict_safe_insert = name in {
         "capability-assessment",
+        "qualification-results",
         "operational-audit",
     }
     new_session = RecordingSession(scalar_results=(None,))
