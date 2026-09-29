@@ -1802,37 +1802,53 @@ def test_add_results_uses_the_explicit_probe_result_mapper(
 
 
 def test_qualification_add_assessment_inserts_a_new_identity_once() -> None:
-    session = RecordingSession(scalar_results=(None,))
+    session = RecordingSession()
 
     assert qualification_repository(session).add_assessment(ASSESSMENT) is None
 
-    assert [row_values(row) for row in session.added] == [
-        row_values(CapabilityAssessmentMapper.to_row(ASSESSMENT)),
-    ]
-    assert statement_kinds(session) == ["select"]
+    assert session.added == []
+    assert len(session.inserted) == 1
+    assert session.inserted[0].table.name == "capability_assessments"
+    assert statement_kinds(session) == ["insert"]
     assert session.deleted == []
     assert_no_transaction_control(session)
+
+
+def test_qualification_add_assessment_uses_conflict_safe_insert_before_read() -> None:
+    session = RecordingSession()
+
+    qualification_repository(session).add_assessment(ASSESSMENT)
+
+    assert session.scalar_statements == []
+    assert session.added == []
+    assert len(session.inserted) == 1
+    insert = session.inserted[0]
+    assert insert.table.name == "capability_assessments"
+    assert "ON CONFLICT DO NOTHING" in str(
+        insert.compile(dialect=postgresql.dialect()),
+    )
+    assert session.commits == 0
 
 
 def test_qualification_add_assessment_identical_retry_is_an_idempotent_noop(
 ) -> None:
     persisted = CapabilityAssessmentMapper.to_row(ASSESSMENT)
     persisted_before = row_values(persisted)
-    session = RecordingSession(scalar_results=(persisted,))
+    session = RecordingSession(scalar_results=(persisted,), rowcount=0)
 
     assert qualification_repository(session).add_assessment(ASSESSMENT) is None
 
     assert session.added == []
     assert session.deleted == []
     assert row_values(persisted) == persisted_before
-    assert statement_kinds(session) == ["select"]
+    assert statement_kinds(session) == ["insert", "select"]
 
 
 def test_qualification_add_assessment_canonically_equal_retry_is_a_noop() -> None:
     persisted = CapabilityAssessmentMapper.to_row(ASSESSMENT)
     persisted.probe_result_ids = list(reversed(list(persisted.probe_result_ids)))
     persisted_before = row_values(persisted)
-    session = RecordingSession(scalar_results=(persisted,))
+    session = RecordingSession(scalar_results=(persisted,), rowcount=0)
 
     assert qualification_repository(session).add_assessment(ASSESSMENT) is None
 
@@ -1847,7 +1863,7 @@ def test_qualification_add_assessment_divergent_retry_raises_without_mutation(
         assessment(profile_version="2"),
     )
     persisted_before = row_values(persisted)
-    session = RecordingSession(scalar_results=(persisted,))
+    session = RecordingSession(scalar_results=(persisted,), rowcount=0)
 
     with pytest.raises(AppendOnlyConflictError) as captured:
         qualification_repository(session).add_assessment(ASSESSMENT)
@@ -1856,7 +1872,7 @@ def test_qualification_add_assessment_divergent_retry_raises_without_mutation(
     assert session.added == []
     assert session.deleted == []
     assert row_values(persisted) == persisted_before
-    assert statement_kinds(session) == ["select"]
+    assert statement_kinds(session) == ["insert", "select"]
 
 
 def test_qualification_add_assessment_uses_the_explicit_mapper(
@@ -1867,12 +1883,15 @@ def test_qualification_add_assessment_uses_the_explicit_mapper(
     loaded: list[object] = []
     patch_mapper(monkeypatch, CapabilityAssessmentMapper, "to_row", mapped)
     patch_mapper(monkeypatch, CapabilityAssessmentMapper, "from_row", loaded)
-    session = RecordingSession(scalar_results=(None, persisted))
+    session = RecordingSession(
+        scalar_results=(persisted,),
+        rowcounts=(1, 0),
+    )
 
     qualification_repository(session).add_assessment(ASSESSMENT)
     qualification_repository(session).add_assessment(ASSESSMENT)
 
-    assert mapped == [ASSESSMENT]
+    assert mapped == [ASSESSMENT, ASSESSMENT]
     assert loaded == [persisted]
 
 
@@ -2199,25 +2218,26 @@ def test_qualification_probe_result_failures_are_sanitized() -> None:
 
 
 def test_qualification_assessment_failures_are_sanitized() -> None:
-    read_session = RecordingSession(failure=RuntimeError(DRIVER_TEXT))
+    write_session = RecordingSession(failure=RuntimeError(DRIVER_TEXT))
 
     with pytest.raises(OperationalPersistenceError) as captured:
-        qualification_repository(read_session).add_assessment(ASSESSMENT)
-
-    assert str(captured.value) == "capability assessment read failed"
-    assert_error_is_sanitized(captured.value)
-
-    write_session = RecordingSession(
-        scalar_results=(None,),
-        failure=RuntimeError(DRIVER_TEXT),
-        failure_methods=("add",),
-    )
-
-    with pytest.raises(OperationalPersistenceError) as captured_write:
         qualification_repository(write_session).add_assessment(ASSESSMENT)
 
-    assert str(captured_write.value) == "capability assessment write failed"
-    assert_error_is_sanitized(captured_write.value)
+    assert str(captured.value) == "capability assessment write failed"
+    assert_error_is_sanitized(captured.value)
+
+    read_session = RecordingSession(
+        scalar_results=(None,),
+        rowcount=0,
+        failure=RuntimeError(DRIVER_TEXT),
+        failure_methods=("scalar",),
+    )
+
+    with pytest.raises(OperationalPersistenceError) as captured_read:
+        qualification_repository(read_session).add_assessment(ASSESSMENT)
+
+    assert str(captured_read.value) == "capability assessment read failed"
+    assert_error_is_sanitized(captured_read.value)
     assert write_session.added == []
 
 
@@ -3811,6 +3831,7 @@ def test_append_only_guard_holds_for_every_task12_append_operation(
 ) -> None:
     uses_conflict_safe_insert = name in {
         "capability-assessment",
+        "qualification-assessment",
         "qualification-results",
         "operational-audit",
     }
