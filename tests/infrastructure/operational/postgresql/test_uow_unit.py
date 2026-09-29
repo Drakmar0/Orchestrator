@@ -492,9 +492,11 @@ def test_append_and_mutable_update_share_one_transaction_without_auto_commit() -
         assert uow.capabilities._session is session
         assert uow.audit._session is session
 
-    assert len(session.added) == 2  # one capability row and one audit row
-    assert len(session.statements) == 1  # exactly the revision-conditioned update
-    assert len(session.scalar_statements) == 1  # the audit existence read
+    assert len(session.added) == 1  # the capability row
+    assert len(session.statements) == 2  # revision update plus audit insert
+    assert sum(statement.is_update for statement in session.statements) == 1
+    assert sum(statement.is_insert for statement in session.statements) == 1
+    assert session.scalar_statements == []  # the insert is conflict-safe
     assert session.commits == 0  # repositories never auto-commit
     assert session.rollbacks == 1
     assert session.closes == 1
