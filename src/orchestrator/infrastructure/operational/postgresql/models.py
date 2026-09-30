@@ -339,6 +339,3 @@ class OperationalAuditRecordRow(Base):
     causation_id: Mapped[UUID] = mapped_column(Uuid)
     evidence_reference: Mapped[str | None] = mapped_column(String)
     provenance: Mapped[list] = mapped_column(JSON)
-
-
-

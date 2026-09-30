@@ -489,7 +489,3 @@ class OperationalAuditMapper:
             evidence_reference=row.evidence_reference,
             provenance=_load_provenance(row.provenance),
         )
-
-
-
-

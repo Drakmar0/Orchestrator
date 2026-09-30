@@ -765,9 +765,3 @@ def test_revision_columns_carry_non_negative_checks() -> None:
             and "revision >= 1" in str(constraint.sqltext)
             for constraint in table.constraints
         ), f"{name} must carry a revision >= 1 check"
-
-
-
-
-
-
