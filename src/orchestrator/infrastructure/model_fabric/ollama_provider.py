@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 
 from orchestrator.infrastructure.model_fabric.http_transport import BoundedHttpTransport
 from orchestrator.infrastructure.model_fabric.ollama_runtime import ManagedOllamaRuntime
@@ -47,10 +48,20 @@ class OllamaTextProvider:
         runtime: ManagedOllamaRuntime,
         model_id: str,
         transport: BoundedHttpTransport,
+        *,
+        timeout_seconds: float = 60,
     ) -> None:
+        if (
+            isinstance(timeout_seconds, bool)
+            or not isinstance(timeout_seconds, (int, float))
+            or not math.isfinite(timeout_seconds)
+            or not 0 < timeout_seconds <= 300
+        ):
+            raise ModelInvocationError(ModelErrorCode.REQUEST_REJECTED) from None
         self._runtime = runtime
         self._model_id = model_id
         self._transport = transport
+        self._timeout_seconds = timeout_seconds
 
     def prepare(self) -> None:
         self._runtime.verify_installed(self._model_id)
@@ -81,7 +92,7 @@ class OllamaTextProvider:
         response = self._transport.post_json_guarded(
             self._runtime.endpoint + "/api/chat",
             headers={}, payload=payload,
-            timeout_seconds=60, max_response_bytes=1_000_000,
+            timeout_seconds=self._timeout_seconds, max_response_bytes=1_000_000,
             connection_guard=self._runtime.connection_is_managed,
         )
         if response.status_code != 200:

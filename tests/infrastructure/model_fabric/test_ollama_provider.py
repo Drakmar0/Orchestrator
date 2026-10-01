@@ -42,6 +42,7 @@ class Transport:
         self.payload = payload
         self.status = status
         self.calls = []
+        self.timeouts = []
 
     def post_json(self, endpoint, headers, payload, timeout_seconds, max_response_bytes):
         self.calls.append((endpoint, payload))
@@ -52,6 +53,7 @@ class Transport:
         connection_guard,
     ):
         assert connection_guard(None)
+        self.timeouts.append(timeout_seconds)
         return self.post_json(endpoint, headers, payload, timeout_seconds, max_response_bytes)
 
 
@@ -92,6 +94,26 @@ def test_text_request_is_nonstreaming_and_usage_is_normalized() -> None:
     assert result.finish_reason is FinishReason.STOP
     assert (result.usage.input_tokens, result.usage.output_tokens, result.usage.total_tokens) == (10, 3, 13)
     assert result.cost.source is CostSource.NOT_AVAILABLE
+    assert transport.timeouts == [60]
+
+
+def test_slow_local_model_can_use_a_bounded_explicit_timeout() -> None:
+    transport = Transport(response())
+    provider = provider_module().OllamaTextProvider(
+        Runtime(), "qwen:latest", transport, timeout_seconds=180,
+    )
+    assert provider.generate(request()).output_text == "answer"
+    assert transport.timeouts == [180]
+
+
+@pytest.mark.parametrize("invalid", [0, float("inf"), 301, "180"])
+def test_local_timeout_rejects_unbounded_or_invalid_values(invalid) -> None:
+    with pytest.raises(ModelInvocationError) as exc:
+        provider_module().OllamaTextProvider(
+            Runtime(), "qwen:latest", Transport(response()),
+            timeout_seconds=invalid,
+        )
+    assert exc.value.code is ModelErrorCode.REQUEST_REJECTED
 
 
 @pytest.mark.parametrize(

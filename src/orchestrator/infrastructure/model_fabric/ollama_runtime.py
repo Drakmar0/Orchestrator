@@ -180,7 +180,7 @@ class ManagedOllamaRuntime:
             raise ModelInvocationError(ModelErrorCode.UNAVAILABLE) from None
         response = self._transport.get(
             self.endpoint + "/api/tags", headers={},
-            timeout_seconds=5, max_response_bytes=1_000_000,
+            timeout_seconds=30, max_response_bytes=1_000_000,
         )
         if (
             process.poll() is not None

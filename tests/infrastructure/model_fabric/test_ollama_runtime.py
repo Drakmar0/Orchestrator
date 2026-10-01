@@ -40,9 +40,11 @@ class FakeTransport:
     def __init__(self, names=("qwen:latest",)):
         self.names = names
         self.calls = []
+        self.timeouts = []
 
     def get(self, endpoint, headers, timeout_seconds, max_response_bytes):
         self.calls.append(endpoint)
+        self.timeouts.append(timeout_seconds)
         body = json.dumps({"models": [{"name": name} for name in self.names]}).encode()
         return HttpResponse(200, body)
 
@@ -83,6 +85,7 @@ def test_managed_child_forces_no_cloud_and_does_not_inherit_secret(monkeypatch, 
     assert "OLLAMA_API_KEY" not in env
     assert "OLLAMA_MODELS" not in env
     assert transport.calls == [f"http://127.0.0.1:{port}/api/tags"]
+    assert transport.timeouts == [30]
     runtime.stop()
     assert process.terminated == 1
 
