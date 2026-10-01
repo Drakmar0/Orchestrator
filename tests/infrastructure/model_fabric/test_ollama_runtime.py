@@ -59,6 +59,7 @@ def test_managed_child_forces_no_cloud_and_does_not_inherit_secret(monkeypatch, 
     executable.write_bytes(b"stub")
     monkeypatch.setenv("OLLAMA_DEBUG_LOG_REQUESTS", "1")
     monkeypatch.setenv("OLLAMA_API_KEY", "secret")
+    monkeypatch.setenv("OLLAMA_MODELS", "C:\\untrusted-model-store")
     spawned = []
     process = FakeProcess()
 
@@ -80,6 +81,7 @@ def test_managed_child_forces_no_cloud_and_does_not_inherit_secret(monkeypatch, 
     assert env["OLLAMA_HOST"] == f"127.0.0.1:{port}"
     assert "OLLAMA_DEBUG_LOG_REQUESTS" not in env
     assert "OLLAMA_API_KEY" not in env
+    assert "OLLAMA_MODELS" not in env
     assert transport.calls == [f"http://127.0.0.1:{port}/api/tags"]
     runtime.stop()
     assert process.terminated == 1
@@ -121,6 +123,42 @@ def test_dead_child_or_missing_installed_model_blocks_content(monkeypatch, tmp_p
         runtime.verify_installed("other:latest")
     assert dead.value.code is ModelErrorCode.UNAVAILABLE
     assert len(transport.calls) == 1
+
+
+def test_managed_child_can_use_an_explicit_local_model_store(monkeypatch, tmp_path) -> None:
+    module = runtime_module()
+    executable = tmp_path / "ollama.exe"
+    executable.write_bytes(b"stub")
+    model_store = tmp_path / "models"
+    model_store.mkdir()
+    process = FakeProcess()
+    spawned = []
+    monkeypatch.setattr(
+        module.subprocess, "Popen",
+        lambda args, **kwargs: spawned.append(kwargs) or process,
+    )
+    runtime = module.ManagedOllamaRuntime(
+        executable, free_port(), FakeTransport(), model_store=model_store,
+    )
+    runtime.start()
+    assert spawned[0]["env"]["OLLAMA_MODELS"] == str(model_store)
+    runtime.stop()
+
+
+def test_model_list_waits_briefly_for_the_managed_listener(monkeypatch, tmp_path) -> None:
+    module = runtime_module()
+    executable = tmp_path / "ollama.exe"
+    executable.write_bytes(b"stub")
+    process = FakeProcess()
+    monkeypatch.setattr(module.subprocess, "Popen", lambda *a, **kw: process)
+    owners = iter([None, None, process.pid, process.pid])
+    monkeypatch.setattr(module, "_listener_owner_pid", lambda _port: next(owners))
+    transport = FakeTransport()
+    runtime = module.ManagedOllamaRuntime(executable, free_port(), transport)
+    runtime.start()
+    runtime.verify_installed("qwen:latest")
+    assert len(transport.calls) == 1
+    runtime.stop()
 
 
 @pytest.mark.parametrize("model_id", ["model:cloud", "model-cloud"])

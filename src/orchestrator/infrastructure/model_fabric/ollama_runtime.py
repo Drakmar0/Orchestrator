@@ -10,6 +10,7 @@ import subprocess
 import sys
 import ctypes
 from pathlib import Path
+from time import monotonic, sleep
 
 from orchestrator.infrastructure.model_fabric.http_transport import BoundedHttpTransport
 from orchestrator.model_fabric.contracts import ModelErrorCode, ModelInvocationError
@@ -103,10 +104,12 @@ class ManagedOllamaRuntime:
         executable: Path,
         port: int,
         transport: BoundedHttpTransport,
+        model_store: Path | None = None,
     ) -> None:
         self._executable = executable
         self._port = port
         self._transport = transport
+        self._model_store = model_store
         self._process: subprocess.Popen | None = None
 
     @property
@@ -119,6 +122,15 @@ class ManagedOllamaRuntime:
             or not self._executable.is_file()
             or not isinstance(self._port, int)
             or not 1 <= self._port <= 65535
+            or (
+                self._model_store is not None
+                and (
+                    not isinstance(self._model_store, Path)
+                    or not self._model_store.is_absolute()
+                    or not self._model_store.is_dir()
+                    or str(self._model_store).startswith("\\\\")
+                )
+            )
         ):
             raise ModelInvocationError(ModelErrorCode.UNAVAILABLE) from None
         try:
@@ -133,6 +145,8 @@ class ManagedOllamaRuntime:
             }
             environment["OLLAMA_HOST"] = f"127.0.0.1:{self._port}"
             environment["OLLAMA_NO_CLOUD"] = "1"
+            if self._model_store is not None:
+                environment["OLLAMA_MODELS"] = str(self._model_store)
             self._process = subprocess.Popen(
                 [str(self._executable), "serve"],
                 env=environment,
@@ -157,7 +171,12 @@ class ManagedOllamaRuntime:
         process = self._process
         if process is None or process.poll() is not None:
             raise ModelInvocationError(ModelErrorCode.UNAVAILABLE) from None
-        if _listener_owner_pid(self._port) != process.pid:
+        owner = _listener_owner_pid(self._port)
+        deadline = monotonic() + 10
+        while owner is None and process.poll() is None and monotonic() < deadline:
+            sleep(0.05)
+            owner = _listener_owner_pid(self._port)
+        if owner != process.pid:
             raise ModelInvocationError(ModelErrorCode.UNAVAILABLE) from None
         response = self._transport.get(
             self.endpoint + "/api/tags", headers={},
