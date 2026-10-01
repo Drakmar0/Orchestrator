@@ -161,3 +161,17 @@ def test_windows_listener_owner_matches_actual_process() -> None:
         listener.bind(("127.0.0.1", 0))
         listener.listen()
         assert module._listener_owner_pid(listener.getsockname()[1]) == os.getpid()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows TCP owner API")
+def test_windows_established_connection_owner_matches_server_process() -> None:
+    module = runtime_module()
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        with socket.create_connection(listener.getsockname()) as client:
+            with listener.accept()[0] as accepted:
+                assert module._established_owner_pid(
+                    listener.getsockname()[1], client.getsockname()[1]
+                ) == os.getpid()
+                assert accepted.getpeername() == client.getsockname()

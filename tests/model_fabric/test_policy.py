@@ -50,3 +50,30 @@ def test_initial_policy_matrix(classification, locality, billing, allowed, code)
         with pytest.raises(c.ModelInvocationError) as exc:
             policy.enforce_policy(request, descriptor)
         assert exc.value.code.name == code
+
+
+@pytest.mark.parametrize(
+    ("request_change", "descriptor_change", "code"),
+    [
+        ({"data_classification": "SECRET"}, {}, "PRIVACY_DENIED"),
+        ({"data_classification": "PUBLIC"}, {}, "PRIVACY_DENIED"),
+        ({}, {"locality": "LOCAL"}, "PRIVACY_DENIED"),
+        ({}, {"billing_mode": "LOCAL"}, "BILLING_DENIED"),
+    ],
+)
+def test_unvalidated_model_copies_cannot_bypass_policy(
+    request_change, descriptor_change, code
+) -> None:
+    c, policy = modules()
+    request = c.ModelRequest(
+        request_id="aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+        messages=(c.ModelMessage(role=c.ModelRole.USER, content="hello"),),
+        data_classification=c.DataClassification.PRIVATE,
+    ).model_copy(update=request_change)
+    descriptor = c.ModelDescriptor(
+        provider_id="provider", model_id="model",
+        locality=c.ModelLocality.LOCAL, billing_mode=c.BillingMode.LOCAL,
+    ).model_copy(update=descriptor_change)
+    with pytest.raises(c.ModelInvocationError) as exc:
+        policy.enforce_policy(request, descriptor)
+    assert exc.value.code.name == code

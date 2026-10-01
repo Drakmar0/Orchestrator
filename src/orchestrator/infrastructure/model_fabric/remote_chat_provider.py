@@ -137,7 +137,7 @@ class RemoteChatTextProvider:
             ):
                 raise ValueError("nontext response")
             reason = choice["finish_reason"]
-            if not isinstance(reason, str):
+            if not isinstance(reason, str) or reason in {"tool_calls", "function_call"}:
                 raise ValueError("invalid finish reason")
             finish = {
                 "stop": FinishReason.STOP,

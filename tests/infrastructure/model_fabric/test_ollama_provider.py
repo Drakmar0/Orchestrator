@@ -33,6 +33,9 @@ class Runtime:
     def verify_installed(self, model_id):
         self.models.append(model_id)
 
+    def connection_is_managed(self, _connected):
+        return True
+
 
 class Transport:
     def __init__(self, payload, status=200):
@@ -43,6 +46,13 @@ class Transport:
     def post_json(self, endpoint, headers, payload, timeout_seconds, max_response_bytes):
         self.calls.append((endpoint, payload))
         return HttpResponse(self.status, json.dumps(self.payload).encode())
+
+    def post_json_guarded(
+        self, endpoint, headers, payload, timeout_seconds, max_response_bytes,
+        connection_guard,
+    ):
+        assert connection_guard(None)
+        return self.post_json(endpoint, headers, payload, timeout_seconds, max_response_bytes)
 
 
 def request():
@@ -88,6 +98,8 @@ def test_text_request_is_nonstreaming_and_usage_is_normalized() -> None:
     "reply",
     [
         response({"role": "assistant", "content": "answer", "tool_calls": [{"function": "shell"}]}),
+        response({"role": "assistant", "content": "answer", "tool_calls": []}),
+        response(done_reason="tool_calls"),
         response({"role": "assistant", "content": [{"type": "image"}]}),
         response({"role": "assistant", "content": ""}),
         response(done=False),
@@ -113,3 +125,17 @@ def test_structured_http_status_maps_to_sanitized_error(status, code) -> None:
     with pytest.raises(ModelInvocationError) as exc:
         provider.generate(request())
     assert exc.value.code is code
+
+
+def test_direct_local_adapter_rejects_secret_before_runtime_or_http() -> None:
+    runtime = Runtime()
+    transport = Transport(response())
+    secret_request = request().model_copy(
+        update={"data_classification": DataClassification.SECRET}
+    )
+    provider = provider_module().OllamaTextProvider(runtime, "qwen:latest", transport)
+    with pytest.raises(ModelInvocationError) as exc:
+        provider.generate(secret_request)
+    assert exc.value.code is ModelErrorCode.PRIVACY_DENIED
+    assert runtime.models == []
+    assert transport.calls == []

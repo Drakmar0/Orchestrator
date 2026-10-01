@@ -139,3 +139,33 @@ def test_connection_timeout_is_sanitized(monkeypatch) -> None:
         )
     assert exc.value.code is ModelErrorCode.TIMEOUT
     assert "secret" not in str(exc.value)
+
+
+def test_guarded_post_checks_connected_socket_before_sending_body() -> None:
+    transport = transport_module().BoundedHttpTransport()
+    checked = []
+    with server() as (base, seen):
+        reply = transport.post_json_guarded(
+            base + "/api/chat", headers={}, payload={"content": "private"},
+            timeout_seconds=2, max_response_bytes=100,
+            connection_guard=lambda connected: checked.append(
+                (connected.getsockname(), connected.getpeername())
+            ) or True,
+        )
+    assert reply.status_code == 200
+    assert len(checked) == 1
+    assert checked[0][1][0] == "127.0.0.1"
+    assert len(seen) == 1
+
+
+def test_guarded_post_does_not_send_body_when_connection_is_foreign() -> None:
+    transport = transport_module().BoundedHttpTransport()
+    with server() as (base, seen):
+        with pytest.raises(ModelInvocationError) as exc:
+            transport.post_json_guarded(
+                base + "/api/chat", headers={}, payload={"content": "private"},
+                timeout_seconds=2, max_response_bytes=100,
+                connection_guard=lambda _connected: False,
+            )
+    assert exc.value.code is ModelErrorCode.UNAVAILABLE
+    assert seen == []

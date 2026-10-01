@@ -109,6 +109,8 @@ def test_text_and_reported_usage_normalize_without_invented_cost() -> None:
     "reply",
     [
         answer(message={"role": "assistant", "content": "answer", "tool_calls": [{"id": "1"}]}),
+        {"choices": [{"message": {"role": "assistant", "content": "answer"},
+                      "finish_reason": "tool_calls"}]},
         answer(message={"role": "assistant", "content": "answer", "function_call": {"name": "shell"}}),
         answer(message={"role": "assistant", "content": [{"type": "image"}]}),
         answer(message={"role": "assistant", "content": ""}),

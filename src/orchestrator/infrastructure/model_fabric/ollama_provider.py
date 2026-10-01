@@ -9,6 +9,7 @@ from orchestrator.infrastructure.model_fabric.ollama_runtime import ManagedOllam
 from orchestrator.model_fabric.contracts import (
     CostEstimate,
     CostSource,
+    DataClassification,
     FinishReason,
     ModelErrorCode,
     ModelInvocationError,
@@ -56,6 +57,11 @@ class OllamaTextProvider:
 
     def generate(self, request: ModelRequest) -> ModelResponse:
         # Also protect direct adapter use outside ModelInvocationService.
+        if (
+            not isinstance(request.data_classification, DataClassification)
+            or request.data_classification is DataClassification.SECRET
+        ):
+            raise ModelInvocationError(ModelErrorCode.PRIVACY_DENIED) from None
         self.prepare()
         payload: dict[str, object] = {
             "model": self._model_id,
@@ -72,10 +78,11 @@ class OllamaTextProvider:
             options["num_predict"] = request.max_output_tokens
         if options:
             payload["options"] = options
-        response = self._transport.post_json(
+        response = self._transport.post_json_guarded(
             self._runtime.endpoint + "/api/chat",
             headers={}, payload=payload,
             timeout_seconds=60, max_response_bytes=1_000_000,
+            connection_guard=self._runtime.connection_is_managed,
         )
         if response.status_code != 200:
             raise ModelInvocationError(_status_error(response.status_code)) from None
@@ -89,11 +96,11 @@ class OllamaTextProvider:
                 or message.get("role") != "assistant"
                 or not isinstance(content, str)
                 or not content
-                or message.get("tool_calls")
+                or "tool_calls" in message
             ):
                 raise ValueError("invalid text response")
             reason = data.get("done_reason")
-            if not isinstance(reason, str):
+            if not isinstance(reason, str) or reason == "tool_calls":
                 raise ValueError("invalid finish reason")
             finish = {
                 "stop": FinishReason.STOP,

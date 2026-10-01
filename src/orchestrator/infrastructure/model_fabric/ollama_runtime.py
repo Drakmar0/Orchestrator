@@ -58,6 +58,45 @@ def _listener_owner_pid(port: int) -> int | None:
         return None
 
 
+def _established_owner_pid(server_port: int, client_port: int) -> int | None:
+    """Find the server PID for one established IPv4 loopback connection."""
+    if sys.platform != "win32":
+        return None
+    try:
+        size = ctypes.c_ulong(0)
+        query = ctypes.windll.iphlpapi.GetExtendedTcpTable
+        query.argtypes = (
+            ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong), ctypes.c_bool,
+            ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong,
+        )
+        query.restype = ctypes.c_ulong
+        # TCP_TABLE_OWNER_PID_ALL = 5, ERROR_INSUFFICIENT_BUFFER = 122.
+        if query(None, ctypes.byref(size), False, socket.AF_INET, 5, 0) != 122:
+            return None
+        buffer = ctypes.create_string_buffer(size.value)
+        if query(buffer, ctypes.byref(size), False, socket.AF_INET, 5, 0) != 0:
+            return None
+        count = struct.unpack_from("<I", buffer.raw, 0)[0]
+        if size.value < 4 + count * 24:
+            return None
+        owners: set[int] = set()
+        for index in range(count):
+            state, address, local_port, remote, remote_port, pid = (
+                struct.unpack_from("<6I", buffer.raw, 4 + index * 24)
+            )
+            if (
+                state == 5  # MIB_TCP_STATE_ESTAB
+                and socket.inet_ntoa(struct.pack("<I", address)) == "127.0.0.1"
+                and socket.inet_ntoa(struct.pack("<I", remote)) == "127.0.0.1"
+                and socket.ntohs(local_port & 0xFFFF) == server_port
+                and socket.ntohs(remote_port & 0xFFFF) == client_port
+            ):
+                owners.add(pid)
+        return next(iter(owners)) if len(owners) == 1 else None
+    except Exception:
+        return None
+
+
 class ManagedOllamaRuntime:
     def __init__(
         self,
@@ -142,6 +181,23 @@ class ManagedOllamaRuntime:
             raise ModelInvocationError(ModelErrorCode.INVALID_RESPONSE) from None
         if model_id not in names:
             raise ModelInvocationError(ModelErrorCode.DESTINATION_NOT_CONFIGURED) from None
+
+    def connection_is_managed(self, connected: socket.socket) -> bool:
+        """Bind prompt delivery to the child that owns the accepted socket."""
+        process = self._process
+        if process is None or process.poll() is not None:
+            return False
+        try:
+            client_host, client_port = connected.getsockname()[:2]
+            server_host, server_port = connected.getpeername()[:2]
+            return (
+                client_host == server_host == "127.0.0.1"
+                and server_port == self._port
+                and _established_owner_pid(server_port, client_port) == process.pid
+                and process.poll() is None
+            )
+        except Exception:
+            return False
 
     def stop(self) -> None:
         process, self._process = self._process, None

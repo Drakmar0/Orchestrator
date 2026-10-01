@@ -5,8 +5,9 @@ from __future__ import annotations
 import http.client
 import json
 import math
+import socket
 import ssl
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
@@ -47,6 +48,25 @@ class BoundedHttpTransport:
             "POST", endpoint, headers, body, timeout_seconds, max_response_bytes
         )
 
+    def post_json_guarded(
+        self,
+        endpoint: str,
+        headers: Mapping[str, str],
+        payload: Mapping[str, object],
+        timeout_seconds: float,
+        max_response_bytes: int,
+        connection_guard: Callable[[socket.socket], bool],
+    ) -> HttpResponse:
+        """Prove ownership of the established socket before sending the body."""
+        try:
+            body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        except (TypeError, ValueError):
+            raise ModelInvocationError(ModelErrorCode.REQUEST_REJECTED) from None
+        return self._send(
+            "POST", endpoint, headers, body, timeout_seconds, max_response_bytes,
+            connection_guard=connection_guard,
+        )
+
     def _send(
         self,
         method: str,
@@ -55,6 +75,7 @@ class BoundedHttpTransport:
         body: bytes | None,
         timeout_seconds: float,
         max_response_bytes: int,
+        connection_guard: Callable[[socket.socket], bool] | None = None,
     ) -> HttpResponse:
         if (
             not isinstance(timeout_seconds, (float, int))
@@ -98,6 +119,10 @@ class BoundedHttpTransport:
             if body is not None:
                 outbound_headers["Content-Type"] = "application/json"
             path = parts.path
+            if connection_guard is not None:
+                connection.connect()
+                if connection.sock is None or not connection_guard(connection.sock):
+                    raise ModelInvocationError(ModelErrorCode.UNAVAILABLE)
             connection.request(method, path, body=body, headers=outbound_headers)
             response = connection.getresponse()
             if 300 <= response.status < 400:
