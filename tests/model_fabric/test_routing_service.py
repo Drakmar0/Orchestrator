@@ -82,9 +82,10 @@ class Availability:
 
 
 class RouteAudit:
-    def __init__(self, events: list[str], failure=None) -> None:
+    def __init__(self, events: list[str], failure=None, after_append=None) -> None:
         self.events = events
         self.failure = failure
+        self.after_append = after_append
         self.keys = set()
         self.records = []
 
@@ -94,26 +95,37 @@ class RouteAudit:
             raise self.failure or RuntimeError("duplicate; password=secret")
         self.keys.add(record.request_id)
         self.records.append(record)
+        if self.after_append:
+            self.after_append()
 
 
 class InvocationAudit:
-    def __init__(self, events: list[str]) -> None:
+    def __init__(self, events: list[str], after_start=None) -> None:
         self.events = events
         self.records = []
+        self.after_start = after_start
 
     def append(self, record):
         self.events.append(f"invocation:{record.status.value}")
         self.records.append(record)
+        if record.status.value == "STARTED" and self.after_start:
+            self.after_start()
 
 
 class Provider:
-    def __init__(self, events: list[str], selection: ModelSelection, error=None) -> None:
+    def __init__(
+        self, events: list[str], selection: ModelSelection, error=None,
+        after_prepare=None,
+    ) -> None:
         self.events = events
         self.selection = selection
         self.error = error
+        self.after_prepare = after_prepare
 
     def prepare(self):
         self.events.append(f"prepare:{self.selection.provider_id}")
+        if self.after_prepare:
+            self.after_prepare()
 
     def generate(self, incoming):
         self.events.append(f"generate:{self.selection.provider_id}")
@@ -137,11 +149,15 @@ def build(
     remote_error=None,
     invalid_registry=False,
     clock=None,
+    availability_override=None,
+    after_route_audit=None,
+    after_invocation_start=None,
+    after_local_prepare=None,
 ):
-    route_audit = RouteAudit(events, route_failure)
-    invocation_audit = InvocationAudit(events)
-    availability = Availability(events, local, snapshot_failure)
-    local_provider = Provider(events, LOCAL, local_error)
+    route_audit = RouteAudit(events, route_failure, after_route_audit)
+    invocation_audit = InvocationAudit(events, after_invocation_start)
+    availability = availability_override or Availability(events, local, snapshot_failure)
+    local_provider = Provider(events, LOCAL, local_error, after_local_prepare)
     remote_provider = Provider(events, REMOTE, remote_error)
     registry = {
         LOCAL: (
@@ -293,3 +309,128 @@ def test_route_record_and_error_never_include_prompt_or_credentials() -> None:
     values = routes.records[0].model_dump()
     assert not set(values) & {"messages", "output_text", "credential", "endpoint"}
     assert "private prompt" not in str(values)
+
+
+def test_observation_created_during_snapshot_is_evaluated_at_snapshot_return() -> None:
+    events = []
+    state = {"now": NOW}
+
+    class FreshDuringSnapshot(Availability):
+        def snapshot(self, selections):
+            self.events.append("snapshot")
+            state["now"] = NOW + timedelta(seconds=2)
+            return {
+                selection: CandidateAvailability(
+                    selection=selection,
+                    available=True,
+                    observed_at=NOW + timedelta(seconds=1),
+                    expires_at=NOW + timedelta(minutes=1),
+                    nonbillable_verified_until=NOW + timedelta(days=1),
+                )
+                for selection in selections
+            }
+
+    service, _, _, _ = build(
+        events, availability_override=FreshDuringSnapshot(events),
+        clock=lambda: state["now"],
+    )
+    assert service.invoke(request(), constraints()).selection == LOCAL
+    assert "prepare:local" in events
+
+
+def test_expiry_during_snapshot_blocks_local_before_prepare() -> None:
+    events = []
+    state = {"now": NOW}
+
+    class ExpiredDuringSnapshot(Availability):
+        def snapshot(self, selections):
+            self.events.append("snapshot")
+            state["now"] = NOW + timedelta(seconds=2)
+            return {
+                selection: CandidateAvailability(
+                    selection=selection,
+                    available=selection == LOCAL,
+                    observed_at=NOW - timedelta(seconds=1),
+                    expires_at=NOW + timedelta(seconds=1),
+                    nonbillable_verified_until=NOW + timedelta(days=1),
+                )
+                for selection in selections
+            }
+
+    service, routes, _, _ = build(
+        events, availability_override=ExpiredDuringSnapshot(events),
+        clock=lambda: state["now"],
+    )
+    with pytest.raises(ModelInvocationError) as error:
+        service.invoke(request(), constraints())
+    assert error.value.code is ModelErrorCode.UNAVAILABLE
+    assert routes.records[0].selection is None
+    assert "prepare:local" not in events
+    assert "prepare:free" not in events
+
+
+def test_nonbillable_confirmation_expiring_during_route_audit_blocks_remote() -> None:
+    events = []
+    state = {"now": NOW}
+
+    class ShortConfirmation(Availability):
+        def snapshot(self, selections):
+            self.events.append("snapshot")
+            return {
+                selection: CandidateAvailability(
+                    selection=selection,
+                    available=selection == REMOTE,
+                    observed_at=NOW - timedelta(seconds=1),
+                    expires_at=NOW + timedelta(minutes=1),
+                    nonbillable_verified_until=NOW + timedelta(seconds=1),
+                )
+                for selection in selections
+            }
+
+    service, routes, _, _ = build(
+        events,
+        availability_override=ShortConfirmation(events),
+        clock=lambda: state["now"],
+        after_route_audit=lambda: state.update(now=NOW + timedelta(seconds=2)),
+    )
+    with pytest.raises(ModelInvocationError) as error:
+        service.invoke(request(), constraints())
+    assert error.value.code is ModelErrorCode.UNAVAILABLE
+    assert routes.records[0].reason is RouteReason.REMOTE_FREE_SELECTED
+    assert "prepare:free" not in events
+    assert "generate:free" not in events
+
+
+@pytest.mark.parametrize("advance_at", ["start_audit", "prepare"])
+def test_expiry_at_provider_boundary_blocks_send_without_fallback(advance_at) -> None:
+    events = []
+    state = {"now": NOW}
+
+    class ShortLocalLease(Availability):
+        def snapshot(self, selections):
+            self.events.append("snapshot")
+            return {
+                selection: CandidateAvailability(
+                    selection=selection,
+                    available=selection == LOCAL,
+                    observed_at=NOW - timedelta(seconds=1),
+                    expires_at=NOW + timedelta(seconds=1),
+                )
+                for selection in selections
+            }
+
+    advance = lambda: state.update(now=NOW + timedelta(seconds=2))
+    service, _, _, _ = build(
+        events,
+        availability_override=ShortLocalLease(events),
+        clock=lambda: state["now"],
+        after_invocation_start=advance if advance_at == "start_audit" else None,
+        after_local_prepare=advance if advance_at == "prepare" else None,
+    )
+    with pytest.raises(ModelInvocationError) as error:
+        service.invoke(request(), constraints())
+    assert error.value.code is ModelErrorCode.UNAVAILABLE
+    assert "generate:local" not in events
+    assert "prepare:free" not in events
+    if advance_at == "start_audit":
+        assert "prepare:local" not in events

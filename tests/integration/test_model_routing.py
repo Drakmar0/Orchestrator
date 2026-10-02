@@ -100,7 +100,7 @@ def test_routed_remote_public_call_audits_before_secret_and_http() -> None:
         secret_resolver=Resolver(events),
         transport=Transport(events),
     )
-    moments = iter(NOW + timedelta(seconds=i) for i in range(4))
+    moments = iter(NOW + timedelta(seconds=i) for i in range(8))
     service = ModelRoutingService(
         registry={
             REMOTE: (

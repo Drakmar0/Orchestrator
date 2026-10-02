@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from datetime import datetime
+from datetime import datetime, timedelta
 from types import MappingProxyType
 
 from orchestrator.model_fabric.contracts import (
     ModelDescriptor,
     ModelErrorCode,
     ModelInvocationError,
+    ModelLocality,
     ModelRequest,
     ModelResponse,
     ModelSelection,
@@ -66,9 +67,9 @@ class ModelRoutingService:
         self, request: ModelRequest, constraints: RoutingConstraints
     ) -> ModelResponse:
         try:
-            now = self._clock()
             selections = tuple(candidate.selection for candidate in self._ordered)
             snapshot = dict(self._availability.snapshot(selections))
+            now = self._clock()
             decision = choose_model(
                 request,
                 self._ordered,
@@ -94,4 +95,31 @@ class ModelRoutingService:
 
         if decision.selection is None:
             raise ModelInvocationError(_ERROR_FOR_REASON[decision.reason]) from None
-        return self._invocation.invoke(request, decision.selection)
+
+        selected = snapshot[decision.selection]
+        descriptor = self._descriptors[decision.selection]
+
+        def check_fresh() -> None:
+            try:
+                current = self._clock()
+                valid = (
+                    current.tzinfo is not None
+                    and current.utcoffset() == timedelta(0)
+                    and selected.available
+                    and selected.observed_at <= current < selected.expires_at
+                    and (
+                        descriptor.locality is not ModelLocality.REMOTE
+                        or (
+                            selected.nonbillable_verified_until is not None
+                            and current < selected.nonbillable_verified_until
+                        )
+                    )
+                )
+            except Exception:
+                valid = False
+            if not valid:
+                raise ModelInvocationError(ModelErrorCode.UNAVAILABLE) from None
+
+        return self._invocation.invoke(
+            request, decision.selection, preflight=check_fresh
+        )

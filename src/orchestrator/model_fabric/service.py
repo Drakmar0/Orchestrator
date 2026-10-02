@@ -31,7 +31,13 @@ class ModelInvocationService:
         self._audit = audit
         self._clock = clock
 
-    def invoke(self, request: ModelRequest, selection: ModelSelection) -> ModelResponse:
+    def invoke(
+        self,
+        request: ModelRequest,
+        selection: ModelSelection,
+        *,
+        preflight: Callable[[], None] | None = None,
+    ) -> ModelResponse:
         entry = self._registry.get(selection)
         if entry is None or (
             entry[0].provider_id != selection.provider_id
@@ -53,7 +59,11 @@ class ModelInvocationService:
 
         self._record(request, selection, descriptor, 0, ModelInvocationStatus.STARTED)
         try:
+            if preflight is not None:
+                preflight()
             provider.prepare()
+            if preflight is not None:
+                preflight()
             response = provider.generate(request)
             if (
                 not isinstance(response, ModelResponse)
