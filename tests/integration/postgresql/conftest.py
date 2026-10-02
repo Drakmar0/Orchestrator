@@ -2,7 +2,7 @@
 
 The gate requires an administrative connection string in
 ``ORCHESTRATOR_TEST_POSTGRES_DSN``.  Every test session receives a uniquely
-named temporary database, migrated explicitly to head and dropped during
+named temporary database, migrated explicitly to its gate revision and dropped during
 fixture teardown.  No SQLite fallback or runtime auto-migration is used.
 """
 
@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import secrets
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import uuid4
@@ -63,9 +64,43 @@ def postgres_dsn() -> str:
 
 @pytest.fixture(scope="session")
 def isolated_postgres_database(postgres_dsn: str) -> IsolatedPostgresDatabase:
+    """Keep the V0.1-C gate on its own exact revision."""
+    yield from _isolated_database(
+        postgres_dsn,
+        prefix="orch_v01c_test",
+        revision="0003_v01c_operational_healthcheck",
+    )
+
+
+@pytest.fixture(scope="session")
+def isolated_v02a_database(postgres_dsn: str) -> IsolatedPostgresDatabase:
+    """Exercise the V0.2-A migration without changing the legacy gate."""
+    yield from _isolated_database(
+        postgres_dsn,
+        prefix="orch_v02a_test",
+        revision="0004_v02a_model_invocations",
+    )
+
+
+@pytest.fixture(scope="session")
+def isolated_v02b_database(postgres_dsn: str) -> IsolatedPostgresDatabase:
+    """Exercise the V0.2-B route migration at its exact revision."""
+    yield from _isolated_database(
+        postgres_dsn,
+        prefix="orch_v02b_test",
+        revision="0005_v02b_model_routes",
+    )
+
+
+def _isolated_database(
+    postgres_dsn: str,
+    *,
+    prefix: str,
+    revision: str,
+) -> Iterator[IsolatedPostgresDatabase]:
     """Create, migrate, yield, and remove a uniquely named test database."""
     admin_url = make_url(postgres_dsn)
-    database_name = f"orch_v01c_test_{uuid4().hex}"
+    database_name = f"{prefix}_{uuid4().hex}"
     database_url = admin_url.set(database=database_name)
     admin_engine = create_engine(admin_url, poolclass=NullPool)
     database_engine: Engine | None = None
@@ -85,7 +120,7 @@ def isolated_postgres_database(postgres_dsn: str) -> IsolatedPostgresDatabase:
             "sqlalchemy.url",
             database_url.render_as_string(hide_password=False).replace("%", "%%"),
         )
-        command.upgrade(alembic_config, "head")
+        command.upgrade(alembic_config, revision)
 
         database_engine = create_engine(database_url, poolclass=NullPool)
         yield IsolatedPostgresDatabase(

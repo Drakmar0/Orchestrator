@@ -2,6 +2,8 @@
 
 **Estado:** aprobado por Gonzalo el 29-09-2026 como dirección arquitectónica para la versión posterior a V0.1-C. Este documento no amplía V0.1-C ni autoriza implementación antes de su cierre y de un plan específico.
 
+**Ampliación propuesta para revisión escrita (01-10-2026):** Gonzalo reafirmó la dirección local habitual con cerebro independiente del PC: la misma tarea debe poder seguir desde el celular mientras el PC permanece encendido o apagado. El diseño detallado está en [continuidad híbrida](2026-10-01-orchestrator-hybrid-continuity-design.md). Esta ampliación no autoriza alojamiento ni gasto.
+
 ## Intención acordada
 
 «IAs sin restricciones» significa que Gonzalo puede elegir modelos y proveedores, incluidos modelos permisivos que no rechacen solicitudes únicamente por las políticas de copyright del proveedor. No significa que el modelo obtenga autoridad para actuar, aprobar sus propias acciones, usar secretos o gastar dinero. Esas decisiones siguen bajo control de Orchestrator y del usuario.
@@ -17,10 +19,11 @@ La compatibilidad futura no debe romper la separación `Need → Capability → 
 ## Siguiente versión: pasos separados
 
 1. **Conexión de modelos sin herramientas.** Un contrato de solicitud y respuesta independiente del proveedor, con un adaptador local/autohospedado y otro remoto. El usuario puede seleccionar un modelo permisivo. La primera capacidad es texto/inferencia, sin acceso del modelo a shell, archivos, GUI o herramientas. Registrar elección, versión, uso, errores y costo estimado sin exponer datos privados.
-2. **Selección y límites.** Elegir entre modelos por capacidad, localidad, privacidad, disponibilidad, cuota y costo. Un fallback sólo puede usarse si respeta todos esos límites. No cambiar a un proveedor pagado o remoto sólo porque se agotó uno gratuito.
+2. **Selección y límites.** Elegir entre modelos por capacidad, ubicación permitida del trabajo, privacidad, disponibilidad verificada del PC/nube, cuota y costo. Se favorece el PC local cuando sea apropiado, incluso si Gonzalo dirige la tarea desde el celular; el trabajo apto para nube puede continuar cuando el PC está apagado, pero el que necesita datos o capacidades locales espera. Un fallback sólo puede usarse antes de enviar contenido y si respeta todos los límites. No cambiar a un proveedor pagado o remoto no autorizado sólo porque se agotó uno gratuito.
 3. **Herramientas y autorización.** Definir identidad, operación, recurso, alcance, vigencia, revocación, auditoría e idempotencia antes de ejecutar acciones propuestas por una IA. La primera prueba debe ser una acción local de sólo lectura. Una autorización temporal de alcance limitado se concede explícitamente y puede revocarse; no nace del texto del modelo.
-4. **Orchestrator como cliente MCP.** Tras el paso 3, conectar primero una herramienta externa de documentación/búsqueda de sólo lectura. Descubrir una herramienta no la califica ni la autoriza. Mantener timeout, límites, auditoría y revocación en Orchestrator.
-5. **Integraciones posteriores.** A2A como adaptador para agentes remotos con tareas acotadas. Orchestrator como servidor MCP sólo cuando exista identidad y autorización para clientes externos; comenzar con consultas de estado de sólo lectura.
+4. **Continuidad híbrida.** Un coordinador persistente fuera del PC conserva tareas y conversaciones. Gonzalo puede dar indicaciones a la misma tarea desde el celular; el PC disponible sigue haciendo trabajo local autorizado aunque Gonzalo esté fuera. Si se apaga, las tareas aptas para nube continúan y los pasos que necesitan el PC se suspenden y revalidan al reconectarlo. Disponibilidad del PC, presencia de Gonzalo detectada con cámara activada voluntariamente y autorización de acciones son señales distintas. Elegir alojamiento y presupuesto requiere aprobación separada; una prueba local no demuestra operación 24/7.
+5. **Orchestrator como cliente MCP.** Tras autorización y continuidad, conectar primero una herramienta externa de documentación/búsqueda de sólo lectura. Descubrir una herramienta no la califica ni la autoriza. Mantener timeout, límites, auditoría y revocación en Orchestrator.
+6. **Integraciones posteriores.** A2A como adaptador para agentes remotos con tareas acotadas. Orchestrator como servidor MCP sólo cuando exista identidad y autorización para clientes externos; comenzar con consultas de estado de sólo lectura.
 
 MCP usado por los asistentes que desarrollan Orchestrator es una decisión distinta y opcional. No se necesita ahora; si surge una duda técnica de versión, podría usarse una fuente documental de sólo lectura, sin secretos ni ejecución.
 
