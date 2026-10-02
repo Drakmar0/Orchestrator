@@ -1,6 +1,6 @@
 # Orchestrator V0.2-C1 — autorización verificable para una lectura local
 
-**Estado:** diseño propuesto para revisión de Gonzalo (02-10-2026). Desarrolla el paso 3 del [roadmap de IA y MCP](2026-09-29-orchestrator-ai-mcp-roadmap-design.md) y la frontera de permisos de la [continuidad híbrida](2026-10-01-orchestrator-hybrid-continuity-design.md). Aprobar este documento no autoriza activar una cuenta, gastar, sincronizar datos privados ni ejecutar herramientas generales.
+**Estado:** aprobado por Gonzalo el 02-10-2026. Desarrolla el paso 3 del [roadmap de IA y MCP](2026-09-29-orchestrator-ai-mcp-roadmap-design.md) y la frontera de permisos de la [continuidad híbrida](2026-10-01-orchestrator-hybrid-continuity-design.md). Aprobar este documento no autoriza activar una cuenta, gastar, sincronizar datos privados ni ejecutar herramientas generales.
 
 ## Resultado y alcance
 
