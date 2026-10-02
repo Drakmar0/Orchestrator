@@ -78,7 +78,17 @@ def isolated_v02a_database(postgres_dsn: str) -> IsolatedPostgresDatabase:
     yield from _isolated_database(
         postgres_dsn,
         prefix="orch_v02a_test",
-        revision="head",
+        revision="0004_v02a_model_invocations",
+    )
+
+
+@pytest.fixture(scope="session")
+def isolated_v02b_database(postgres_dsn: str) -> IsolatedPostgresDatabase:
+    """Exercise the V0.2-B route migration at its exact revision."""
+    yield from _isolated_database(
+        postgres_dsn,
+        prefix="orch_v02b_test",
+        revision="0005_v02b_model_routes",
     )
 
 
