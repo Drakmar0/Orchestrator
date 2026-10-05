@@ -8,6 +8,8 @@ La mayoría de los trabajos se ejecuta en el PC local cuando está disponible y 
 
 La promesa de continuidad depende de un servicio coordinador realmente disponible fuera del PC. No se afirmará funcionamiento permanente por el solo hecho de tener un adaptador de modelos remotos o un proveedor gratuito que puede suspenderse. La elección de alojamiento, nivel de disponibilidad y presupuesto requiere una decisión posterior explícita de Gonzalo.
 
+El objetivo de producto incluye un **vigía de seguridad 24/7**: un componente del plano de control que observe eventos de autorización, sesiones, disponibilidad de Workers y ejecuciones, detecte anomalías y alerte sin concederse permisos ni gasto. Debe seguir operando fuera del PC cuando éste se apague; durante esa desconexión no inventa telemetría local y señala la falta de visibilidad. La aprobación humana de una acción, la detección de presencia por cámara y la vigilancia continua son funciones distintas. El alcance de detección, las respuestas automáticas, el alojamiento y las pruebas de disponibilidad se definirán en un hito de seguridad propio antes de afirmar que el vigía está operativo.
+
 ## Topología y responsabilidades
 
 - Un **coordinador persistente** fuera del PC es la autoridad de identidad de tarea, secuencia de indicaciones, estado, checkpoints, asignaciones y auditoría. No ejecuta una instrucción del modelo por el hecho de recibirla.
