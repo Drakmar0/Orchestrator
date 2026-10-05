@@ -56,6 +56,14 @@ authorization_grants = Table(
         name="ck_authorization_grants_single_terminal",
     ),
     CheckConstraint(
+        "consumed_at IS NULL OR (consumed_at >= issued_at AND consumed_at < expires_at)",
+        name="ck_authorization_grants_consumed_window",
+    ),
+    CheckConstraint(
+        "revoked_at IS NULL OR (revoked_at >= issued_at AND revoked_at < expires_at)",
+        name="ck_authorization_grants_revoked_window",
+    ),
+    CheckConstraint(
         "(revoked_at IS NULL AND revoked_by IS NULL) OR "
         "(revoked_at IS NOT NULL AND revoked_by IS NOT NULL)",
         name="ck_authorization_grants_revoker",
@@ -198,7 +206,7 @@ class PostgreSQLAuthorizationStore:
                     reason = AuthorizationReason.REVOKED
                 elif row["consumed_at"] is not None:
                     reason = AuthorizationReason.CONSUMED
-                elif now >= row["expires_at"]:
+                elif now < row["issued_at"] or now >= row["expires_at"]:
                     reason = AuthorizationReason.EXPIRED
                 else:
                     reason = None
@@ -241,7 +249,7 @@ class PostgreSQLAuthorizationStore:
                 return False
             if row["revoked_at"] is not None or row["consumed_at"] is not None:
                 return False
-            if now >= row["expires_at"]:
+            if now < row["issued_at"] or now >= row["expires_at"]:
                 return False
             session.execute(
                 update(authorization_grants)

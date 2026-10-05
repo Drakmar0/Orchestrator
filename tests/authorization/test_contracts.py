@@ -146,3 +146,19 @@ def test_port_surface_and_sanitized_error():
     err = c.AuthorizationError(c.AuthorizationErrorCode.GRANT_DENIED)
     assert err.code is c.AuthorizationErrorCode.GRANT_DENIED
     assert "GRANT_DENIED" in str(err)
+
+
+def test_grant_terminal_times_stay_inside_its_lifetime():
+    c = contracts()
+    base = dict(
+        grant_id=uuid4(), approval_id=uuid4(), actor_id=uuid4(),
+        session_id=uuid4(), action_id=uuid4(),
+        operation=c.ActionOperation.WORKER_STATUS_READ, resource_id=uuid4(),
+        locality=c.ActionLocality.LOCAL, issued_at=NOW,
+        expires_at=NOW + timedelta(minutes=10),
+        consumed_at=None, revoked_at=None,
+    )
+    with pytest.raises(ValidationError):
+        c.ActionGrant(**{**base, "consumed_at": base["expires_at"]})
+    with pytest.raises(ValidationError):
+        c.ActionGrant(**{**base, "revoked_at": base["expires_at"]})

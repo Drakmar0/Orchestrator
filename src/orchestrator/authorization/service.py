@@ -49,6 +49,16 @@ class ActionAuthorizationService:
     ) -> UUID:
         if not isinstance(proposal, ActionProposal):
             raise AuthorizationError(AuthorizationErrorCode.APPROVAL_DENIED) from None
+        if (
+            proposal.operation is not ActionOperation.WORKER_STATUS_READ
+            or proposal.locality is not ActionLocality.LOCAL
+        ):
+            now = self._now(AuthorizationErrorCode.APPROVAL_DENIED)
+            verified = actor if isinstance(actor, VerifiedActorContext) else None
+            self._record_denial(
+                verified, proposal, now, AuthorizationReason.SCOPE_MISMATCH,
+            )
+            raise AuthorizationError(AuthorizationErrorCode.APPROVAL_DENIED) from None
         if not isinstance(actor, VerifiedActorContext):
             now = self._now(AuthorizationErrorCode.APPROVAL_DENIED)
             self._record_denial(None, proposal, now, AuthorizationReason.PROOF_INVALID)
@@ -93,14 +103,16 @@ class ActionAuthorizationService:
         grant_id: UUID,
     ) -> WorkerStatusView:
         if (
-            not isinstance(actor, VerifiedActorContext)
-            or not isinstance(proposal, ActionProposal)
+            not isinstance(proposal, ActionProposal)
             or not isinstance(grant_id, UUID)
             or proposal.operation is not ActionOperation.WORKER_STATUS_READ
             or proposal.locality is not ActionLocality.LOCAL
         ):
             raise AuthorizationError(AuthorizationErrorCode.GRANT_DENIED) from None
         now = self._now(AuthorizationErrorCode.GRANT_DENIED)
+        if not isinstance(actor, VerifiedActorContext):
+            self._record_denial(None, proposal, now, AuthorizationReason.PROOF_INVALID)
+            raise AuthorizationError(AuthorizationErrorCode.GRANT_DENIED) from None
         try:
             decision = self._store.consume(grant_id, actor, proposal, now)
         except Exception:

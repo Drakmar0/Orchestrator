@@ -161,3 +161,17 @@ def test_record_denied_without_grant_is_event_only():
     assert len(session.statements) == 2
     assert compiled(session.statements[-1]).startswith("INSERT INTO authorization_events")
     assert session.commits == 1
+
+
+def test_grant_cannot_be_consumed_before_issue_time():
+    m = module()
+    actor, proposal, grant = identity()
+    row = grant.model_dump()
+    row["issued_at"] = NOW + timedelta(seconds=5)
+    row["expires_at"] = NOW + timedelta(minutes=10)
+    session = RecordingSession([row, 0])
+    decision = m.PostgreSQLAuthorizationStore(lambda: session).consume(
+        grant.grant_id, actor, proposal, NOW,
+    )
+    assert decision.reason is AuthorizationReason.EXPIRED
+    assert all("UPDATE authorization_grants" not in compiled(s) for s in session.statements)

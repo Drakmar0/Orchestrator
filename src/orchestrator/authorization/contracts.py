@@ -110,8 +110,8 @@ class ActionGrant(_AuthorizationModel):
         if self.consumed_at is not None and self.revoked_at is not None:
             raise ValueError("grant cannot be consumed and revoked")
         for value in (self.consumed_at, self.revoked_at):
-            if value is not None and value < self.issued_at:
-                raise ValueError("terminal time precedes issue")
+            if value is not None and not self.issued_at <= value < self.expires_at:
+                raise ValueError("terminal time outside grant lifetime")
         return self
 
 

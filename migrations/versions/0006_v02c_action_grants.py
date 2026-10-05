@@ -55,6 +55,16 @@ def upgrade() -> None:
             name="ck_authorization_grants_single_terminal",
         ),
         sa.CheckConstraint(
+            "consumed_at IS NULL OR "
+            "(consumed_at >= issued_at AND consumed_at < expires_at)",
+            name="ck_authorization_grants_consumed_window",
+        ),
+        sa.CheckConstraint(
+            "revoked_at IS NULL OR "
+            "(revoked_at >= issued_at AND revoked_at < expires_at)",
+            name="ck_authorization_grants_revoked_window",
+        ),
+        sa.CheckConstraint(
             "(revoked_at IS NULL AND revoked_by IS NULL) OR "
             "(revoked_at IS NOT NULL AND revoked_by IS NOT NULL)",
             name="ck_authorization_grants_revoker",

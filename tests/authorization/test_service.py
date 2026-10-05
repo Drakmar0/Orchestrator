@@ -232,3 +232,31 @@ def test_approval_is_timestamped_after_confirmation_not_before():
     )
     svc.request_grant(actor, proposal)
     assert store.grants[0].issued_at == later
+
+
+def test_missing_actor_read_is_audited_without_touching_worker():
+    actor, proposal, proof = case()
+    store = Store()
+    workers = Workers(None)
+    svc = make_service(proof, store, workers)
+    with pytest.raises(AuthorizationError) as caught:
+        svc.read_worker_status(None, proposal, uuid4())
+    assert caught.value.code is AuthorizationErrorCode.GRANT_DENIED
+    assert store.denials == [
+        (proposal, None, NOW, AuthorizationReason.PROOF_INVALID),
+    ]
+    assert workers.calls == []
+
+
+def test_out_of_scope_proposal_never_reaches_approval_port():
+    actor, proposal, proof = case()
+    invalid = proposal.model_copy(update={"locality": "REMOTE"})
+    store = Store()
+    approval = Approval(proof)
+    svc = service_module().ActionAuthorizationService(
+        approval, store, Workers(None), lambda: NOW, uuid4,
+    )
+    with pytest.raises(AuthorizationError):
+        svc.request_grant(actor, invalid)
+    assert approval.calls == []
+    assert store.grants == []
