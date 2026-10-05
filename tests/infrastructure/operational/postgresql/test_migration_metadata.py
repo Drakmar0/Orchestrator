@@ -500,8 +500,8 @@ def test_alembic_script_directory_head_is_the_exact_revision() -> None:
     config = Config()
     config.set_main_option("script_location", str(MIGRATIONS_DIR))
     script = ScriptDirectory.from_config(config)
-    assert len(list(script.walk_revisions())) == 5
-    assert script.get_current_head() == "0005_v02b_model_routes"
+    assert len(list(script.walk_revisions())) == 6
+    assert script.get_current_head() == "0006_v02c_action_grants"
 
 
 def test_down_revision_is_none() -> None:

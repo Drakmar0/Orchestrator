@@ -16,13 +16,14 @@ from sqlalchemy import engine_from_config, pool
 from orchestrator.infrastructure.operational.postgresql.models import Base
 from orchestrator.infrastructure.model_fabric.audit_postgresql import MODEL_AUDIT_METADATA
 from orchestrator.infrastructure.model_fabric.routing_audit_postgresql import MODEL_ROUTE_METADATA
+from orchestrator.infrastructure.authorization.postgresql import AUTHORIZATION_METADATA
 
 config = context.config
 
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
-target_metadata = (Base.metadata, MODEL_AUDIT_METADATA, MODEL_ROUTE_METADATA)
+target_metadata = (Base.metadata, MODEL_AUDIT_METADATA, MODEL_ROUTE_METADATA, AUTHORIZATION_METADATA)
 
 
 def _database_url() -> str:
