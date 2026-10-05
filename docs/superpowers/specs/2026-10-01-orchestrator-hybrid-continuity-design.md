@@ -10,6 +10,18 @@ La promesa de continuidad depende de un servicio coordinador realmente disponibl
 
 El objetivo de producto incluye un **vigía de seguridad 24/7**: un componente del plano de control que observe eventos de autorización, sesiones, disponibilidad de Workers y ejecuciones, detecte anomalías y alerte sin concederse permisos ni gasto. Debe seguir operando fuera del PC cuando éste se apague; durante esa desconexión no inventa telemetría local y señala la falta de visibilidad. La aprobación humana de una acción, la detección de presencia por cámara y la vigilancia continua son funciones distintas. El alcance de detección, las respuestas automáticas, el alojamiento y las pruebas de disponibilidad se definirán en un hito de seguridad propio antes de afirmar que el vigía está operativo. **Orchestrator no se declarará plenamente operativo sin ese vigía desplegado y verificado**; un ejecutable local o las pruebas del núcleo no cumplen por sí solos este criterio.
 
+### Requisitos del vigía y de las actualizaciones
+
+Gonzalo quiere que el vigía revise continuamente amenazas nuevas y que Orchestrator mantenga al día su propio software y las herramientas que utiliza, con un historial de hallazgos, decisiones, pruebas, cambios y mejoras. El objetivo es reducir la exposición ante ataques cambiantes, no prometer invulnerabilidad ni instalar automáticamente todo lo publicado en Internet.
+
+- El vigía coteja avisos recientes con un inventario verificable de componentes, versiones, Workers y servicios realmente usados. Prioriza fuentes primarias y estructuradas como [CISA KEV](https://www.cisa.gov/known-exploited-vulnerabilities-catalog), [NVD](https://nvd.nist.gov/developers/vulnerabilities), [OSV](https://google.github.io/osv.dev/api/) y avisos oficiales de los fabricantes. La cuenta de Instagram llamada «Byte» por Gonzalo puede aportar pistas, pero su identidad exacta y sus publicaciones requieren verificación; una publicación social no se convierte en orden de instalación.
+- Una alerta sólo pasa a remediación tras comprobar producto y versión afectados, fuente, impacto, remedio disponible y compatibilidad. El texto de avisos y páginas externas es dato no confiable: no puede modificar la política, autorizar acciones, solicitar secretos ni ordenar comandos al Worker.
+- Una política aprobada de antemano puede permitir la instalación autónoma de parches oficiales de seguridad y versiones menores de herramientas dentro de un alcance cerrado. Antes de aplicar: comprobar procedencia y firmas, integridad, versión, permisos solicitados, pruebas en entorno aislado, respaldo y vía de reversión. Si la actualización falla o rompe una comprobación de salud, detener y revertir cuando sea seguro; registrar el resultado. El diseño detallado de firmas y protección ante versiones antiguas seguirá principios de [TUF](https://theupdateframework.io/docs/overview/).
+- Cambios que amplían privilegios, sustituyen una fuente de confianza, activan gasto, alteran políticas de seguridad o incorporan código generado por una IA al núcleo no se autoconceden permiso. **Gonzalo confirmó el 05-10-2026 que los cambios de código generados por Orchestrator requieren su aprobación antes de instalarse.** El vigía puede preparar una propuesta y ejecutarle pruebas, pero necesita aprobación verificable antes de publicarla. Si no hay parche confiable, alerta y puede recomendar contención dentro de permisos ya concedidos; no inventa una actualización.
+- Un registro durable y consultable conserva hora, fuente, identificador del aviso, componente y versión afectados, evidencia de aplicabilidad, decisión, autorización usada, pruebas, artefacto firmado, instalación, salud posterior y reversión. Los secretos y muestras maliciosas no se copian a ese registro. El vigía revisa sus propios fallos de cobertura y deja propuestas de mejora; no cambia sus reglas de seguridad a partir de su propio texto.
+
+El vigía 24/7 y el mecanismo de actualización segura requieren una especificación, una política de autonomía y pruebas de ataques de cadena de suministro propias. Hoy son **requisitos pendientes**, no funciones implementadas. Su despliegue fuera del PC y cualquier costo necesitan la decisión explícita prevista para la continuidad híbrida.
+
 ## Topología y responsabilidades
 
 - Un **coordinador persistente** fuera del PC es la autoridad de identidad de tarea, secuencia de indicaciones, estado, checkpoints, asignaciones y auditoría. No ejecuta una instrucción del modelo por el hecho de recibirla.
@@ -47,7 +59,8 @@ V0.2-B puede escoger otra opción elegible **antes de enviar contenido** cuando 
 2. V0.2-B: selección y límites con ubicación/disponibilidad, privacidad, cuota y gasto cero por defecto; sin herramientas ni migración automática de contenido privado.
 3. V0.2-C: autorización verificable para acciones, sincronización privada y eventual presupuesto explícito.
 4. Continuidad híbrida: coordinador durable, acceso remoto a la misma tarea, Workers con disponibilidad vencible, suspensión y reanudación segura. Requiere una decisión separada de alojamiento antes de prometer operación con el PC apagado.
-5. Cliente MCP de sólo lectura, después de la autorización. A2A y servidor MCP siguen siendo posteriores.
+5. Vigía de seguridad y actualización segura: primero observación y registro, luego remediación autónoma sólo bajo política aprobada, y finalmente verificación de operación 24/7 fuera del PC. Es criterio de salida del producto completo.
+6. Cliente MCP de sólo lectura, después de la autorización. A2A y servidor MCP siguen siendo posteriores.
 
 Esta secuencia deja preparada la topología desde V0.2-B, sin adelantar permisos ni confundir un modelo remoto con un cerebro siempre activo.
 
