@@ -1,6 +1,6 @@
 # Orchestrator V0.2-C1b — aprobación local con clave de acceso
 
-**Estado:** diseño escrito para revisión de Gonzalo. La dirección de clave de acceso y solicitud persistente fue aprobada el 05-10-2026. Este documento no autoriza despliegue remoto, gasto, sincronización privada ni ampliar las operaciones de C1.
+**Estado:** diseño escrito aprobado por Gonzalo el 06-10-2026 para preparar el plan de implementación. La dirección de clave de acceso y solicitud persistente fue aprobada el 05-10-2026. Este documento no autoriza despliegue remoto, gasto, sincronización privada ni ampliar las operaciones de C1.
 
 ## Propósito y resultado
 
