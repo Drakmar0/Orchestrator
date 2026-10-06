@@ -189,3 +189,152 @@ class LocalIdentityService:
         now = self._now()
         if isinstance(token, str) and token:
             self._store.logout(_digest(token), now)
+
+    @_sanitized
+    def begin_sensitive_operation(
+        self, session_token: str, purpose: str
+    ) -> tuple[UUID, CeremonyOptions]:
+        if purpose not in ("ADD_KEY", "REVOKE_KEY"):
+            raise LocalIdentityError("local identity unavailable")
+        now = self._now()
+        active = self._store.load_session_for_assertion(_digest(session_token), now)
+        if active is None:
+            raise LocalIdentityError("local identity unavailable")
+        actor_id, session_id, credential_id, _, _ = active
+        options = self._verifier.begin_authentication((credential_id,), RP_ID)
+        challenge_id = uuid4()
+        self._store.start_sensitive_challenge(
+            challenge_id=challenge_id, challenge=options.challenge,
+            purpose=purpose, actor_id=actor_id, session_id=session_id,
+            credential_id=credential_id, now=now,
+            expires_at=now + CEREMONY_LIFETIME,
+        )
+        return challenge_id, options
+
+    def _verify_sensitive(
+        self, session_token: str, challenge_id: UUID,
+        response_json: str, purpose: str, now: datetime,
+    ) -> tuple[UUID, UUID, bytes, int, int]:
+        loaded = self._store.load_sensitive_challenge(
+            challenge_id, _digest(session_token), purpose, now,
+        )
+        if loaded is None:
+            raise LocalIdentityError("local identity unavailable")
+        challenge, actor_id, session_id, credential_id, public_key, count = loaded
+        verified = self._verifier.verify_authentication(
+            response_json, challenge,
+            VerifiedCredential(credential_id, public_key, count),
+            self._origin, RP_ID,
+        )
+        return actor_id, session_id, verified.credential_id, count, verified.sign_count
+
+    @_sanitized
+    def begin_add_credential(
+        self, session_token: str, fresh_challenge_id: UUID,
+        fresh_assertion_json: str,
+    ) -> tuple[UUID, CeremonyOptions]:
+        now = self._now()
+        actor_id, session_id, _, old_count, new_count = self._verify_sensitive(
+            session_token, fresh_challenge_id, fresh_assertion_json, "ADD_KEY", now,
+        )
+        consumed_actor = self._store.consume_sensitive_challenge(
+            challenge_id=fresh_challenge_id, token_digest=_digest(session_token),
+            purpose="ADD_KEY", expected_sign_count=old_count,
+            new_sign_count=new_count, now=now,
+        )
+        if consumed_actor != actor_id:
+            raise LocalIdentityError("local identity unavailable")
+        challenge_id = uuid4()
+        options = self._verifier.begin_registration(actor_id, (), RP_ID)
+        self._store.start_add_registration(
+            challenge_id=challenge_id, challenge=options.challenge,
+            actor_id=actor_id, session_id=session_id, now=now,
+            expires_at=now + CEREMONY_LIFETIME,
+        )
+        return challenge_id, options
+
+    @_sanitized
+    def finish_add_credential(
+        self, session_token: str, challenge_id: UUID, response_json: str
+    ) -> None:
+        now = self._now()
+        loaded = self._store.load_add_registration(
+            challenge_id, _digest(session_token), now,
+        )
+        if loaded is None:
+            raise LocalIdentityError("local identity unavailable")
+        challenge, actor_id, _ = loaded
+        verified = self._verifier.verify_registration(
+            response_json, challenge, self._origin, RP_ID,
+        )
+        added = self._store.finish_add_registration(
+            challenge_id=challenge_id, token_digest=_digest(session_token),
+            credential_id=verified.credential_id,
+            public_key=verified.public_key, sign_count=verified.sign_count,
+            now=now,
+        )
+        if not added:
+            raise LocalIdentityError("local identity unavailable")
+
+    @_sanitized
+    def revoke_credential(
+        self, session_token: str, fresh_challenge_id: UUID,
+        fresh_assertion_json: str, credential_id: bytes,
+    ) -> None:
+        now = self._now()
+        _, _, _, old_count, new_count = self._verify_sensitive(
+            session_token, fresh_challenge_id, fresh_assertion_json,
+            "REVOKE_KEY", now,
+        )
+        revoked = self._store.revoke_credential(
+            challenge_id=fresh_challenge_id, token_digest=_digest(session_token),
+            expected_sign_count=old_count, new_sign_count=new_count,
+            target_credential_id=credential_id, now=now,
+        )
+        if not revoked:
+            raise LocalIdentityError("local identity unavailable")
+
+    @_sanitized
+    def begin_recovery(self, recovery_key: str) -> tuple[UUID, CeremonyOptions]:
+        now = self._now()
+        actor = self._store.load_recovery_actor(_digest(recovery_key))
+        if actor is None:
+            raise LocalIdentityError("local identity unavailable")
+        actor_id, excluded_ids = actor
+        challenge_id = uuid4()
+        options = self._verifier.begin_registration(actor_id, excluded_ids, RP_ID)
+        self._store.start_recovery_challenge(
+            challenge_id=challenge_id, challenge=options.challenge,
+            actor_id=actor_id, now=now,
+            expires_at=now + CEREMONY_LIFETIME,
+        )
+        return challenge_id, options
+
+    @_sanitized
+    def recover_local_actor(
+        self, recovery_key: str, replacement_response_json: str,
+        challenge_id: UUID,
+    ) -> str:
+        now = self._now()
+        loaded = self._store.load_recovery_challenge(challenge_id, now)
+        if loaded is None:
+            raise LocalIdentityError("local identity unavailable")
+        challenge, actor_id, verifier_digest = loaded
+        old_digest = _digest(recovery_key)
+        if not hmac.compare_digest(bytes(verifier_digest), old_digest):
+            raise LocalIdentityError("local identity unavailable")
+        credential = self._verifier.verify_registration(
+            replacement_response_json, challenge, self._origin, RP_ID,
+        )
+        new_key = _token(self._random(32))
+        recovered = self._store.recover_actor(
+            challenge_id=challenge_id, actor_id=actor_id,
+            old_recovery_verifier=old_digest,
+            new_recovery_verifier=_digest(new_key),
+            credential_id=credential.credential_id,
+            public_key=credential.public_key,
+            sign_count=credential.sign_count, now=now,
+        )
+        if not recovered:
+            raise LocalIdentityError("local identity unavailable")
+        return new_key

@@ -2,6 +2,7 @@
 
 from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from hashlib import sha256
 import os
 from uuid import uuid4
@@ -244,3 +245,170 @@ def test_two_simultaneous_bootstrap_starts_yield_one_code(isolated_v02c1b_databa
     assert sum(result is not None for result in results) == 1
     with isolated_v02c1b_database.connect() as connection:
         assert len(connection.execute(select(LOCAL_APPROVAL_METADATA.tables["local_approval_bootstrap"])).all()) == 1
+
+
+def _enrolled_and_logged_in(database):
+    from tests.infrastructure.approval.test_webauthn_verifier import _assertion, _registration
+
+    now = datetime(2026, 10, 6, 12, tzinfo=timezone.utc)
+    service = _fresh_identity_service(database, lambda: now)
+    code, challenge_id, options = service.start_first_enrollment()
+    response, private = _registration(options.challenge)
+    receipt, recovery_key = service.finish_first_enrollment(code, response, challenge_id)
+    credential_id = b"controlled-credential-id"
+    login_id, login_options = service.begin_login(credential_id)
+    actor, token, csrf = service.finish_login(
+        login_id, _assertion(login_options.challenge, private)
+    )
+    assert actor.actor_id == receipt.actor_id
+    return service, actor, token, recovery_key, private, now
+
+
+def test_add_and_revoke_key_need_fresh_verified_assertions(isolated_v02c1b_database):
+    from tests.infrastructure.approval.test_webauthn_verifier import _assertion, _registration
+
+    service, actor, token, _, private, now = _enrolled_and_logged_in(isolated_v02c1b_database)
+    challenge_id, options = service.begin_sensitive_operation(token, "ADD_KEY")
+    with pytest.raises(Exception):
+        service.begin_add_credential(
+            token, challenge_id, _assertion(options.challenge, private, uv=False, count=3)
+        )
+    challenge_id, options = service.begin_sensitive_operation(token, "ADD_KEY")
+    registration_id, registration_options = service.begin_add_credential(
+        token, challenge_id, _assertion(options.challenge, private, count=3)
+    )
+    response, _ = _registration(registration_options.challenge, credential_id=b"second-key")
+    service.finish_add_credential(token, registration_id, response)
+    challenge_id, options = service.begin_sensitive_operation(token, "REVOKE_KEY")
+    with pytest.raises(Exception):
+        service.revoke_credential(
+            token, challenge_id, _assertion(options.challenge, private, count=4),
+            b"not-this-actor-key",
+        )
+    challenge_id, options = service.begin_sensitive_operation(token, "REVOKE_KEY")
+    service.revoke_credential(
+        token, challenge_id, _assertion(options.challenge, private, count=4), b"second-key"
+    )
+    with isolated_v02c1b_database.connect() as connection:
+        second = connection.execute(select(LOCAL_APPROVAL_METADATA.tables["local_approval_credentials"])
+            .where(LOCAL_APPROVAL_METADATA.tables["local_approval_credentials"].c.credential_id == b"second-key")).mappings().one()
+    assert second["actor_id"] == actor.actor_id
+    assert second["revoked_at"] is not None
+    challenge_id, options = service.begin_sensitive_operation(token, "REVOKE_KEY")
+    with pytest.raises(Exception):
+        service.revoke_credential(
+            token, challenge_id, _assertion(options.challenge, private, count=5),
+            b"controlled-credential-id",
+        )
+    service.logout(token)
+    with pytest.raises(Exception):
+        service.begin_sensitive_operation(token, "ADD_KEY")
+
+
+def test_recovery_rotates_key_and_revokes_unused_grant_atomically(isolated_v02c1b_database):
+    from sqlalchemy.orm import Session
+    from tests.infrastructure.approval.test_webauthn_verifier import _registration
+    from orchestrator.authorization.contracts import ActionGrant, ActionOperation, ActionLocality
+    from orchestrator.infrastructure.authorization.postgresql import (
+        PostgreSQLAuthorizationStore, authorization_events, authorization_grants,
+    )
+
+    service, actor, token, recovery_key, _, now = _enrolled_and_logged_in(isolated_v02c1b_database)
+    grant_id, action_id = uuid4(), uuid4()
+    authorization = PostgreSQLAuthorizationStore(lambda: Session(isolated_v02c1b_database.engine))
+    authorization.issue(ActionGrant(
+        grant_id=grant_id, approval_id=uuid4(), action_id=action_id,
+        actor_id=actor.actor_id, session_id=actor.session_id,
+        operation=ActionOperation.WORKER_STATUS_READ, resource_id=uuid4(),
+        locality=ActionLocality.LOCAL, issued_at=now,
+        expires_at=now + timedelta(minutes=5), consumed_at=None,
+        revoked_at=None,
+    ))
+    with pytest.raises(Exception):
+        service.begin_recovery("wrong-recovery-key")
+    challenge_id, options = service.begin_recovery(recovery_key)
+    response, _ = _registration(options.challenge, credential_id=b"recovery-key")
+    rotated = service.recover_local_actor(recovery_key, response, challenge_id)
+    assert rotated != recovery_key
+    assert service.resolve_session(token) is None
+    with pytest.raises(Exception):
+        service.begin_recovery(recovery_key)
+    with isolated_v02c1b_database.connect() as connection:
+        grant = connection.execute(select(authorization_grants)
+            .where(authorization_grants.c.grant_id == grant_id)).mappings().one()
+        kinds = connection.execute(select(authorization_events.c.kind)
+            .where(authorization_events.c.action_id == action_id)
+            .order_by(authorization_events.c.sequence)).scalars().all()
+        credentials = connection.execute(select(LOCAL_APPROVAL_METADATA.tables["local_approval_credentials"])).mappings().all()
+    assert grant["revoked_at"] == now
+    assert kinds == ["GRANTED", "REVOKED"]
+    assert {row["credential_id"] for row in credentials if row["revoked_at"] is None} == {b"recovery-key"}
+
+
+def test_two_simultaneous_recoveries_yield_one_rotation(isolated_v02c1b_database):
+    from tests.infrastructure.approval.test_webauthn_verifier import _registration
+
+    service, _, token, recovery_key, _, _ = _enrolled_and_logged_in(isolated_v02c1b_database)
+    first_id, first_options = service.begin_recovery(recovery_key)
+    second_id, second_options = service.begin_recovery(recovery_key)
+    first_response, _ = _registration(first_options.challenge, credential_id=b"replacement-a")
+    second_response, _ = _registration(second_options.challenge, credential_id=b"replacement-b")
+
+    def finish(args):
+        challenge_id, response = args
+        try:
+            return service.recover_local_actor(recovery_key, response, challenge_id)
+        except Exception:
+            return None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        rotated = list(pool.map(finish, ((first_id, first_response), (second_id, second_response))))
+    assert sum(item is not None for item in rotated) == 1
+    assert service.resolve_session(token) is None
+
+
+def test_recovery_race_with_grant_consumption_has_one_terminal_state(isolated_v02c1b_database):
+    from sqlalchemy.orm import Session
+    from tests.infrastructure.approval.test_webauthn_verifier import _registration
+    from orchestrator.authorization.contracts import ActionGrant, ActionProposal, ActionOperation, ActionLocality
+    from orchestrator.infrastructure.authorization.postgresql import (
+        PostgreSQLAuthorizationStore, authorization_grants,
+    )
+
+    service, actor, token, recovery_key, _, now = _enrolled_and_logged_in(isolated_v02c1b_database)
+    authorization = PostgreSQLAuthorizationStore(lambda: Session(isolated_v02c1b_database.engine))
+    grant_id, action_id, worker_id = uuid4(), uuid4(), uuid4()
+    authorization.issue(ActionGrant(
+        grant_id=grant_id, approval_id=uuid4(), action_id=action_id,
+        actor_id=actor.actor_id, session_id=actor.session_id,
+        operation=ActionOperation.WORKER_STATUS_READ, resource_id=worker_id,
+        locality=ActionLocality.LOCAL, issued_at=now,
+        expires_at=now + timedelta(minutes=5), consumed_at=None, revoked_at=None,
+    ))
+    proposal = ActionProposal(
+        action_id=action_id, operation=ActionOperation.WORKER_STATUS_READ,
+        resource_id=worker_id, locality=ActionLocality.LOCAL,
+    )
+    challenge_id, options = service.begin_recovery(recovery_key)
+    response, _ = _registration(options.challenge, credential_id=b"racing-replacement")
+    barrier = Barrier(2)
+
+    def recover():
+        barrier.wait()
+        return service.recover_local_actor(recovery_key, response, challenge_id)
+
+    def consume():
+        barrier.wait()
+        return authorization.consume(grant_id, actor, proposal, now)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        recovery_future = pool.submit(recover)
+        consume_future = pool.submit(consume)
+        assert recovery_future.result() != recovery_key
+        decision = consume_future.result()
+    with isolated_v02c1b_database.connect() as connection:
+        grant = connection.execute(select(authorization_grants)
+            .where(authorization_grants.c.grant_id == grant_id)).mappings().one()
+    assert (grant["consumed_at"] is not None) != (grant["revoked_at"] is not None)
+    assert decision.authorized == (grant["consumed_at"] is not None)
+    assert service.resolve_session(token) is None

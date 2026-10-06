@@ -63,3 +63,23 @@ def test_identity_requires_exact_localhost_origin(origin):
     with pytest.raises(Exception, match="local identity unavailable"):
         LocalIdentityService(object(), LocalWebAuthnVerifier(),
                              lambda: datetime.now(timezone.utc), os.urandom, origin=origin)
+
+
+def test_sensitive_key_operation_rejects_unknown_purpose_before_database_access():
+    class Store:
+        def __getattr__(self, name):
+            raise AssertionError("invalid purpose must be rejected first")
+
+    service = _service(Store(), lambda: datetime(2026, 10, 6, tzinfo=timezone.utc))
+    with pytest.raises(Exception, match="local identity unavailable"):
+        service.begin_sensitive_operation("opaque", "EXPORT_PRIVATE_KEY")
+
+
+def test_sensitive_key_operation_rejects_stale_session():
+    class Store:
+        def resolve_session(self, token_digest, now):
+            return None
+
+    service = _service(Store(), lambda: datetime(2026, 10, 6, tzinfo=timezone.utc))
+    with pytest.raises(Exception, match="local identity unavailable"):
+        service.begin_sensitive_operation("expired", "ADD_KEY")

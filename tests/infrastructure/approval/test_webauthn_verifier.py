@@ -39,9 +39,9 @@ def _key_material():
 
 
 def _registration(challenge: bytes, *, uv: bool = True, origin: str = ORIGIN,
-                  rp_id: str = RP_ID):
+                  rp_id: str = RP_ID,
+                  credential_id: bytes = b"controlled-credential-id"):
     private, cose = _key_material()
-    credential_id = b"controlled-credential-id"
     flags = 0x41 | (0x04 if uv else 0)
     auth_data = (
         hashlib.sha256(rp_id.encode()).digest()

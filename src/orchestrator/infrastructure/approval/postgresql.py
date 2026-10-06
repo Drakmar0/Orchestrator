@@ -18,6 +18,10 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import Session
 
+from orchestrator.infrastructure.authorization.postgresql import (
+    authorization_events, authorization_grants,
+)
+
 
 LOCAL_APPROVAL_METADATA = MetaData()
 
@@ -368,3 +372,320 @@ class PostgreSQLLocalApprovalStore:
                 .where(local_approval_sessions.c.issued_at <= now)
                 .values(revoked_at=now))
         self._run(write)
+
+    def load_session_for_assertion(self, token_digest: bytes, now: datetime):
+        def read(session: Session):
+            row = session.execute(select(
+                local_approval_sessions.c.actor_id,
+                local_approval_sessions.c.session_id,
+                local_approval_sessions.c.credential_id,
+                local_approval_sessions.c.token_digest,
+                local_approval_credentials.c.public_key,
+                local_approval_credentials.c.sign_count,
+            ).join(local_approval_credentials,
+                   local_approval_sessions.c.credential_id == local_approval_credentials.c.credential_id)
+             .where(local_approval_sessions.c.token_digest == token_digest)
+             .where(local_approval_sessions.c.expires_at > now)
+             .where(local_approval_sessions.c.revoked_at.is_(None))
+             .where(local_approval_credentials.c.revoked_at.is_(None))
+             .where(local_approval_sessions.c.actor_id == local_approval_credentials.c.actor_id)).one_or_none()
+            if row is None or not hmac.compare_digest(bytes(row.token_digest), token_digest):
+                return None
+            return (row.actor_id, row.session_id, row.credential_id,
+                    bytes(row.public_key), row.sign_count)
+        return self._run(read)
+
+    def start_sensitive_challenge(
+        self, *, challenge_id: UUID, challenge: bytes, purpose: str,
+        actor_id: UUID, session_id: UUID, credential_id: bytes,
+        now: datetime, expires_at: datetime,
+    ) -> None:
+        def write(session: Session) -> None:
+            session.execute(insert(local_approval_challenges).values(
+                challenge_id=challenge_id, challenge=challenge, kind=purpose,
+                actor_id=actor_id, session_id=session_id,
+                credential_id=credential_id, issued_at=now,
+                expires_at=expires_at, used_at=None,
+            ))
+        self._run(write)
+
+    def load_sensitive_challenge(
+        self, challenge_id: UUID, token_digest: bytes, purpose: str, now: datetime,
+    ):
+        def read(session: Session):
+            row = session.execute(select(
+                local_approval_challenges.c.challenge,
+                local_approval_challenges.c.actor_id,
+                local_approval_challenges.c.session_id,
+                local_approval_challenges.c.credential_id,
+                local_approval_credentials.c.public_key,
+                local_approval_credentials.c.sign_count,
+            ).join(local_approval_sessions,
+                   local_approval_challenges.c.session_id == local_approval_sessions.c.session_id)
+             .join(local_approval_credentials,
+                   local_approval_challenges.c.credential_id == local_approval_credentials.c.credential_id)
+             .where(local_approval_challenges.c.challenge_id == challenge_id)
+             .where(local_approval_challenges.c.kind == purpose)
+             .where(local_approval_challenges.c.used_at.is_(None))
+             .where(local_approval_challenges.c.expires_at > now)
+             .where(local_approval_sessions.c.token_digest == token_digest)
+             .where(local_approval_sessions.c.expires_at > now)
+             .where(local_approval_sessions.c.revoked_at.is_(None))
+             .where(local_approval_credentials.c.revoked_at.is_(None))
+             .where(local_approval_sessions.c.actor_id == local_approval_challenges.c.actor_id)
+             .where(local_approval_sessions.c.credential_id == local_approval_challenges.c.credential_id)).one_or_none()
+            return tuple(row) if row is not None else None
+        return self._run(read)
+
+    @staticmethod
+    def _locked_sensitive_rows(
+        session: Session, challenge_id: UUID, token_digest: bytes,
+        purpose: str, now: datetime,
+    ):
+        challenge = session.execute(select(local_approval_challenges)
+            .where(local_approval_challenges.c.challenge_id == challenge_id)
+            .where(local_approval_challenges.c.kind == purpose)
+            .where(local_approval_challenges.c.used_at.is_(None))
+            .where(local_approval_challenges.c.expires_at > now)
+            .with_for_update()).mappings().one_or_none()
+        if challenge is None:
+            return None
+        current = session.execute(select(local_approval_sessions)
+            .where(local_approval_sessions.c.session_id == challenge["session_id"])
+            .where(local_approval_sessions.c.token_digest == token_digest)
+            .where(local_approval_sessions.c.expires_at > now)
+            .where(local_approval_sessions.c.revoked_at.is_(None))
+            .with_for_update()).mappings().one_or_none()
+        if current is None or current["actor_id"] != challenge["actor_id"] or current["credential_id"] != challenge["credential_id"]:
+            return None
+        credential = session.execute(select(local_approval_credentials)
+            .where(local_approval_credentials.c.credential_id == challenge["credential_id"])
+            .with_for_update()).mappings().one_or_none()
+        if credential is None or credential["revoked_at"] is not None or credential["actor_id"] != challenge["actor_id"]:
+            return None
+        return challenge, current, credential
+
+    def consume_sensitive_challenge(
+        self, *, challenge_id: UUID, token_digest: bytes, purpose: str,
+        expected_sign_count: int, new_sign_count: int, now: datetime,
+    ) -> UUID | None:
+        def write(session: Session) -> UUID | None:
+            locked = self._locked_sensitive_rows(session, challenge_id, token_digest, purpose, now)
+            if locked is None:
+                return None
+            challenge, _, credential = locked
+            if credential["sign_count"] != expected_sign_count:
+                return None
+            session.execute(update(local_approval_credentials)
+                .where(local_approval_credentials.c.credential_id == challenge["credential_id"])
+                .values(sign_count=new_sign_count))
+            session.execute(update(local_approval_challenges)
+                .where(local_approval_challenges.c.challenge_id == challenge_id)
+                .values(used_at=now))
+            return challenge["actor_id"]
+        return self._run(write)
+
+    def start_add_registration(
+        self, *, challenge_id: UUID, challenge: bytes, actor_id: UUID,
+        session_id: UUID, now: datetime, expires_at: datetime,
+    ) -> None:
+        def write(session: Session) -> None:
+            session.execute(insert(local_approval_challenges).values(
+                challenge_id=challenge_id, challenge=challenge, kind="ADD_KEY",
+                actor_id=actor_id, session_id=session_id,
+                issued_at=now, expires_at=expires_at, used_at=None,
+            ))
+        self._run(write)
+
+    def load_add_registration(self, challenge_id: UUID, token_digest: bytes, now: datetime):
+        def read(session: Session):
+            row = session.execute(select(
+                local_approval_challenges.c.challenge,
+                local_approval_challenges.c.actor_id,
+                local_approval_challenges.c.session_id,
+            ).join(local_approval_sessions,
+                   local_approval_challenges.c.session_id == local_approval_sessions.c.session_id)
+             .where(local_approval_challenges.c.challenge_id == challenge_id)
+             .where(local_approval_challenges.c.kind == "ADD_KEY")
+             .where(local_approval_challenges.c.credential_id.is_(None))
+             .where(local_approval_challenges.c.used_at.is_(None))
+             .where(local_approval_challenges.c.expires_at > now)
+             .where(local_approval_sessions.c.token_digest == token_digest)
+             .where(local_approval_sessions.c.expires_at > now)
+             .where(local_approval_sessions.c.revoked_at.is_(None))
+             .where(local_approval_sessions.c.actor_id == local_approval_challenges.c.actor_id)).one_or_none()
+            return tuple(row) if row is not None else None
+        return self._run(read)
+
+    def finish_add_registration(
+        self, *, challenge_id: UUID, token_digest: bytes,
+        credential_id: bytes, public_key: bytes, sign_count: int,
+        now: datetime,
+    ) -> bool:
+        def write(session: Session) -> bool:
+            challenge = session.execute(select(local_approval_challenges)
+                .where(local_approval_challenges.c.challenge_id == challenge_id)
+                .where(local_approval_challenges.c.kind == "ADD_KEY")
+                .where(local_approval_challenges.c.credential_id.is_(None))
+                .where(local_approval_challenges.c.used_at.is_(None))
+                .where(local_approval_challenges.c.expires_at > now)
+                .with_for_update()).mappings().one_or_none()
+            if challenge is None:
+                return False
+            active = session.execute(select(local_approval_sessions)
+                .where(local_approval_sessions.c.session_id == challenge["session_id"])
+                .where(local_approval_sessions.c.token_digest == token_digest)
+                .where(local_approval_sessions.c.expires_at > now)
+                .where(local_approval_sessions.c.revoked_at.is_(None))
+                .with_for_update()).mappings().one_or_none()
+            if active is None or active["actor_id"] != challenge["actor_id"]:
+                return False
+            session.execute(insert(local_approval_credentials).values(
+                credential_id=credential_id, actor_id=challenge["actor_id"],
+                public_key=public_key, sign_count=sign_count,
+                created_at=now, revoked_at=None,
+            ))
+            session.execute(update(local_approval_challenges)
+                .where(local_approval_challenges.c.challenge_id == challenge_id)
+                .values(used_at=now))
+            return True
+        return self._run(write)
+
+    def revoke_credential(
+        self, *, challenge_id: UUID, token_digest: bytes,
+        expected_sign_count: int, new_sign_count: int,
+        target_credential_id: bytes, now: datetime,
+    ) -> bool:
+        def write(session: Session) -> bool:
+            locked = self._locked_sensitive_rows(session, challenge_id, token_digest, "REVOKE_KEY", now)
+            if locked is None:
+                return False
+            challenge, _, authenticating = locked
+            if authenticating["sign_count"] != expected_sign_count:
+                return False
+            active = session.execute(select(local_approval_credentials)
+                .where(local_approval_credentials.c.actor_id == challenge["actor_id"])
+                .where(local_approval_credentials.c.revoked_at.is_(None))
+                .order_by(local_approval_credentials.c.credential_id)
+                .with_for_update()).mappings().all()
+            if len(active) <= 1 or target_credential_id not in {row["credential_id"] for row in active}:
+                return False
+            session.execute(update(local_approval_credentials)
+                .where(local_approval_credentials.c.credential_id == target_credential_id)
+                .values(revoked_at=now))
+            session.execute(update(local_approval_sessions)
+                .where(local_approval_sessions.c.credential_id == target_credential_id)
+                .where(local_approval_sessions.c.revoked_at.is_(None))
+                .values(revoked_at=now))
+            if target_credential_id != challenge["credential_id"]:
+                session.execute(update(local_approval_credentials)
+                    .where(local_approval_credentials.c.credential_id == challenge["credential_id"])
+                    .values(sign_count=new_sign_count))
+            session.execute(update(local_approval_challenges)
+                .where(local_approval_challenges.c.challenge_id == challenge_id)
+                .values(used_at=now))
+            return True
+        return self._run(write)
+
+    def load_recovery_actor(self, recovery_verifier: bytes):
+        def read(session: Session):
+            actors = session.execute(select(local_approval_actors.c.actor_id,
+                                            local_approval_actors.c.recovery_verifier)).all()
+            if len(actors) != 1 or not hmac.compare_digest(bytes(actors[0].recovery_verifier), recovery_verifier):
+                return None
+            credential_ids = session.execute(select(local_approval_credentials.c.credential_id)
+                .where(local_approval_credentials.c.actor_id == actors[0].actor_id)
+                .where(local_approval_credentials.c.revoked_at.is_(None))).scalars().all()
+            return actors[0].actor_id, tuple(credential_ids)
+        return self._run(read)
+
+    def start_recovery_challenge(
+        self, *, challenge_id: UUID, challenge: bytes, actor_id: UUID,
+        now: datetime, expires_at: datetime,
+    ) -> None:
+        def write(session: Session) -> None:
+            session.execute(insert(local_approval_challenges).values(
+                challenge_id=challenge_id, challenge=challenge, kind="RECOVERY",
+                actor_id=actor_id, issued_at=now, expires_at=expires_at,
+                used_at=None,
+            ))
+        self._run(write)
+
+    def load_recovery_challenge(self, challenge_id: UUID, now: datetime):
+        def read(session: Session):
+            row = session.execute(select(
+                local_approval_challenges.c.challenge,
+                local_approval_challenges.c.actor_id,
+                local_approval_actors.c.recovery_verifier,
+            ).join(local_approval_actors,
+                   local_approval_challenges.c.actor_id == local_approval_actors.c.actor_id)
+             .where(local_approval_challenges.c.challenge_id == challenge_id)
+             .where(local_approval_challenges.c.kind == "RECOVERY")
+             .where(local_approval_challenges.c.used_at.is_(None))
+             .where(local_approval_challenges.c.expires_at > now)).one_or_none()
+            return tuple(row) if row is not None else None
+        return self._run(read)
+
+    def recover_actor(
+        self, *, challenge_id: UUID, actor_id: UUID,
+        old_recovery_verifier: bytes, new_recovery_verifier: bytes,
+        credential_id: bytes, public_key: bytes, sign_count: int,
+        now: datetime,
+    ) -> bool:
+        def write(session: Session) -> bool:
+            actor = session.execute(select(local_approval_actors)
+                .where(local_approval_actors.c.actor_id == actor_id)
+                .with_for_update()).mappings().one_or_none()
+            if actor is None or not hmac.compare_digest(bytes(actor["recovery_verifier"]), old_recovery_verifier):
+                return False
+            challenge = session.execute(select(local_approval_challenges)
+                .where(local_approval_challenges.c.challenge_id == challenge_id)
+                .where(local_approval_challenges.c.kind == "RECOVERY")
+                .where(local_approval_challenges.c.actor_id == actor_id)
+                .where(local_approval_challenges.c.used_at.is_(None))
+                .where(local_approval_challenges.c.expires_at > now)
+                .with_for_update()).mappings().one_or_none()
+            if challenge is None:
+                return False
+            session.execute(update(local_approval_credentials)
+                .where(local_approval_credentials.c.actor_id == actor_id)
+                .where(local_approval_credentials.c.revoked_at.is_(None))
+                .values(revoked_at=now))
+            session.execute(update(local_approval_sessions)
+                .where(local_approval_sessions.c.actor_id == actor_id)
+                .where(local_approval_sessions.c.revoked_at.is_(None))
+                .values(revoked_at=now))
+            grants = session.execute(select(authorization_grants)
+                .where(authorization_grants.c.actor_id == actor_id)
+                .where(authorization_grants.c.consumed_at.is_(None))
+                .where(authorization_grants.c.revoked_at.is_(None))
+                .where(authorization_grants.c.issued_at <= now)
+                .where(authorization_grants.c.expires_at > now)
+                .order_by(authorization_grants.c.grant_id)
+                .with_for_update()).mappings().all()
+            for grant in grants:
+                session.execute(update(authorization_grants)
+                    .where(authorization_grants.c.grant_id == grant["grant_id"])
+                    .values(revoked_at=now, revoked_by=actor_id))
+                last_sequence = session.execute(select(authorization_events.c.sequence)
+                    .where(authorization_events.c.action_id == grant["action_id"])
+                    .order_by(authorization_events.c.sequence.desc())
+                    .limit(1)).scalar_one_or_none()
+                session.execute(insert(authorization_events).values(
+                    action_id=grant["action_id"], sequence=0 if last_sequence is None else last_sequence + 1,
+                    kind="REVOKED", occurred_at=now,
+                    grant_id=grant["grant_id"], reason=None,
+                ))
+            session.execute(insert(local_approval_credentials).values(
+                credential_id=credential_id, actor_id=actor_id,
+                public_key=public_key, sign_count=sign_count,
+                created_at=now, revoked_at=None,
+            ))
+            session.execute(update(local_approval_actors)
+                .where(local_approval_actors.c.actor_id == actor_id)
+                .values(recovery_verifier=new_recovery_verifier, recovery_rotated_at=now))
+            session.execute(update(local_approval_challenges)
+                .where(local_approval_challenges.c.challenge_id == challenge_id)
+                .values(used_at=now))
+            return True
+        return self._run(write)
