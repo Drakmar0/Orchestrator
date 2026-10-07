@@ -26,6 +26,7 @@ from orchestrator.authorization.contracts import (
     VerifiedActorContext,
 )
 from orchestrator.authorization.service import ActionAuthorizationService
+from orchestrator.infrastructure.authorization.postgresql import PostgreSQLAuthorizationStore
 
 
 _COOKIE = "orchestrator_session"
@@ -296,6 +297,11 @@ def create_local_approval_app(
     origin = identity.origin
     if origin != approval.origin or origin != f"http://localhost:{urlsplit(origin).port}":
         raise ValueError("local origin mismatch")
+    if isinstance(action_service, ActionAuthorizationService):
+        authority = action_service._store
+        if (not isinstance(authority, PostgreSQLAuthorizationStore)
+            or not authority._require_local_session):
+            raise ValueError("local session guard required")
     app = Starlette(routes=[
         Route("/", _index), Route("/app.js", _script),
         Route("/api/enrollment/options", _enrollment_options),

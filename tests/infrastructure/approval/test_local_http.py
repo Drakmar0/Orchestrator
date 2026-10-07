@@ -3,6 +3,7 @@
 from datetime import datetime, timezone
 from uuid import uuid4
 
+import pytest
 from starlette.testclient import TestClient
 
 from orchestrator.authorization.contracts import VerifiedActorContext
@@ -134,3 +135,33 @@ def test_approved_but_unissued_grant_is_reported_uncertain():
             if status.json()["state"] == "RESULT_UNCERTAIN":
                 break
         assert status.json()["state"] == "RESULT_UNCERTAIN"
+
+
+def test_session_store_outage_fails_closed_without_worker_read():
+    from orchestrator.infrastructure.approval.local_http import create_local_approval_app
+
+    class Offline(Identity):
+        def resolve_session(self, token):
+            raise RuntimeError("database address and secret")
+
+    with TestClient(create_local_approval_app(Offline(), Approval(), Actions()),
+                    base_url=ORIGIN) as client:
+        client.cookies.set("orchestrator_session", "opaque-session")
+        response = client.post("/api/actions", json={"worker_id": str(uuid4())}, headers={
+            "origin": ORIGIN, "x-orchestrator-csrf": "csrf-secret",
+        })
+    assert response.status_code == 403
+    assert "secret" not in response.text
+
+
+def test_live_c1_service_cannot_be_composed_with_unguarded_grants():
+    from orchestrator.authorization.service import ActionAuthorizationService
+    from orchestrator.infrastructure.authorization.postgresql import PostgreSQLAuthorizationStore
+    from orchestrator.infrastructure.approval.local_http import create_local_approval_app
+
+    actions = ActionAuthorizationService(
+        object(), PostgreSQLAuthorizationStore(lambda: None), object(),
+        lambda: datetime(2026, 10, 6, tzinfo=timezone.utc), uuid4,
+    )
+    with pytest.raises(ValueError, match="local session guard required"):
+        create_local_approval_app(Identity(), Approval(), actions)
