@@ -689,3 +689,222 @@ class PostgreSQLLocalApprovalStore:
                 .values(used_at=now))
             return True
         return self._run(write)
+
+    def create_request(
+        self, *, action_id: UUID, actor_id: UUID, session_id: UUID,
+        operation: str, worker_id: UUID, now: datetime, expires_at: datetime,
+    ) -> bool:
+        def write(session: Session) -> bool:
+            active = session.execute(select(local_approval_sessions)
+                .where(local_approval_sessions.c.session_id == session_id)
+                .where(local_approval_sessions.c.actor_id == actor_id)
+                .where(local_approval_sessions.c.issued_at <= now)
+                .where(local_approval_sessions.c.expires_at > now)
+                .where(local_approval_sessions.c.revoked_at.is_(None))
+                .with_for_update()).mappings().one_or_none()
+            if active is None:
+                return False
+            credential = session.execute(select(local_approval_credentials.c.revoked_at)
+                .where(local_approval_credentials.c.credential_id == active["credential_id"])).one_or_none()
+            if credential is None or credential.revoked_at is not None:
+                return False
+            session.execute(insert(local_approval_requests).values(
+                action_id=action_id, actor_id=actor_id, session_id=session_id,
+                operation=operation, worker_id=worker_id, state="PENDING",
+                created_at=now, expires_at=expires_at,
+                resolved_at=None, approval_id=None,
+            ))
+            return True
+        return self._run(write)
+
+    def request_for_actor(
+        self, *, action_id: UUID, actor_id: UUID, session_id: UUID,
+        now: datetime,
+    ):
+        def read(session: Session):
+            row = session.execute(select(local_approval_requests)
+                .where(local_approval_requests.c.action_id == action_id)
+                .where(local_approval_requests.c.actor_id == actor_id)
+                .where(local_approval_requests.c.session_id == session_id)
+                .with_for_update()).mappings().one_or_none()
+            if row is None:
+                return None
+            active = session.execute(select(local_approval_sessions.c.credential_id)
+                .where(local_approval_sessions.c.session_id == session_id)
+                .where(local_approval_sessions.c.actor_id == actor_id)
+                .where(local_approval_sessions.c.expires_at > now)
+                .where(local_approval_sessions.c.revoked_at.is_(None))).one_or_none()
+            if active is None:
+                return None
+            credential = session.execute(select(local_approval_credentials.c.revoked_at)
+                .where(local_approval_credentials.c.credential_id == active.credential_id)).one_or_none()
+            if credential is None or credential.revoked_at is not None:
+                return None
+            if row["state"] == "PENDING" and now >= row["expires_at"]:
+                session.execute(update(local_approval_requests)
+                    .where(local_approval_requests.c.action_id == action_id)
+                    .values(state="EXPIRED", resolved_at=now))
+                return {**row, "state": "EXPIRED", "resolved_at": now}
+            return dict(row)
+        return self._run(read)
+
+    def request_for_token(self, token_digest: bytes, action_id: UUID, now: datetime):
+        def read(session: Session):
+            active = session.execute(select(local_approval_sessions)
+                .where(local_approval_sessions.c.token_digest == token_digest)
+                .where(local_approval_sessions.c.expires_at > now)
+                .where(local_approval_sessions.c.revoked_at.is_(None))).mappings().one_or_none()
+            if active is None or not hmac.compare_digest(bytes(active["token_digest"]), token_digest):
+                return None
+            row = session.execute(select(local_approval_requests)
+                .where(local_approval_requests.c.action_id == action_id)
+                .where(local_approval_requests.c.actor_id == active["actor_id"])
+                .where(local_approval_requests.c.session_id == active["session_id"])
+                .with_for_update()).mappings().one_or_none()
+            if row is None:
+                return None
+            if row["state"] == "PENDING" and now >= row["expires_at"]:
+                session.execute(update(local_approval_requests)
+                    .where(local_approval_requests.c.action_id == action_id)
+                    .values(state="EXPIRED", resolved_at=now))
+                return {**row, "state": "EXPIRED", "resolved_at": now}
+            return dict(row)
+        return self._run(read)
+
+    def start_approval_assertion(
+        self, *, token_digest: bytes, action_id: UUID,
+        challenge_id: UUID, challenge: bytes, now: datetime,
+        expires_at: datetime,
+    ) -> bool:
+        def write(session: Session) -> bool:
+            request = session.execute(select(local_approval_requests)
+                .where(local_approval_requests.c.action_id == action_id)
+                .with_for_update()).mappings().one_or_none()
+            if request is None or request["state"] != "PENDING" or now >= request["expires_at"]:
+                return False
+            active = session.execute(select(local_approval_sessions)
+                .where(local_approval_sessions.c.session_id == request["session_id"])
+                .where(local_approval_sessions.c.actor_id == request["actor_id"])
+                .where(local_approval_sessions.c.token_digest == token_digest)
+                .where(local_approval_sessions.c.expires_at > now)
+                .where(local_approval_sessions.c.revoked_at.is_(None))
+                .with_for_update()).mappings().one_or_none()
+            if active is None:
+                return False
+            credential = session.execute(select(local_approval_credentials.c.revoked_at)
+                .where(local_approval_credentials.c.credential_id == active["credential_id"])).one_or_none()
+            if credential is None or credential.revoked_at is not None:
+                return False
+            session.execute(insert(local_approval_challenges).values(
+                challenge_id=challenge_id, challenge=challenge, kind="APPROVE",
+                actor_id=request["actor_id"], session_id=request["session_id"],
+                action_id=action_id, credential_id=active["credential_id"],
+                issued_at=now, expires_at=min(expires_at, request["expires_at"]),
+                used_at=None,
+            ))
+            return True
+        return self._run(write)
+
+    def load_approval_assertion(
+        self, token_digest: bytes, action_id: UUID, challenge_id: UUID,
+        now: datetime,
+    ):
+        def read(session: Session):
+            row = session.execute(select(
+                local_approval_challenges.c.challenge,
+                local_approval_challenges.c.credential_id,
+                local_approval_credentials.c.public_key,
+                local_approval_credentials.c.sign_count,
+            ).join(local_approval_requests,
+                   local_approval_challenges.c.action_id == local_approval_requests.c.action_id)
+             .join(local_approval_sessions,
+                   local_approval_challenges.c.session_id == local_approval_sessions.c.session_id)
+             .join(local_approval_credentials,
+                   local_approval_challenges.c.credential_id == local_approval_credentials.c.credential_id)
+             .where(local_approval_challenges.c.challenge_id == challenge_id)
+             .where(local_approval_challenges.c.kind == "APPROVE")
+             .where(local_approval_challenges.c.action_id == action_id)
+             .where(local_approval_challenges.c.used_at.is_(None))
+             .where(local_approval_challenges.c.expires_at > now)
+             .where(local_approval_requests.c.state == "PENDING")
+             .where(local_approval_requests.c.expires_at > now)
+             .where(local_approval_sessions.c.token_digest == token_digest)
+             .where(local_approval_sessions.c.expires_at > now)
+             .where(local_approval_sessions.c.revoked_at.is_(None))
+             .where(local_approval_credentials.c.revoked_at.is_(None))
+             .where(local_approval_challenges.c.actor_id == local_approval_sessions.c.actor_id)
+             .where(local_approval_challenges.c.credential_id == local_approval_sessions.c.credential_id)).one_or_none()
+            return tuple(row) if row is not None else None
+        return self._run(read)
+
+    def approve_request(
+        self, *, token_digest: bytes, action_id: UUID,
+        challenge_id: UUID, credential_id: bytes,
+        expected_sign_count: int, new_sign_count: int,
+        approval_id: UUID, now: datetime,
+    ) -> bool:
+        def write(session: Session) -> bool:
+            request = session.execute(select(local_approval_requests)
+                .where(local_approval_requests.c.action_id == action_id)
+                .with_for_update()).mappings().one_or_none()
+            if request is None or request["state"] != "PENDING" or now >= request["expires_at"]:
+                return False
+            challenge = session.execute(select(local_approval_challenges)
+                .where(local_approval_challenges.c.challenge_id == challenge_id)
+                .where(local_approval_challenges.c.kind == "APPROVE")
+                .where(local_approval_challenges.c.action_id == action_id)
+                .where(local_approval_challenges.c.used_at.is_(None))
+                .where(local_approval_challenges.c.expires_at > now)
+                .with_for_update()).mappings().one_or_none()
+            if (challenge is None or challenge["actor_id"] != request["actor_id"]
+                    or challenge["session_id"] != request["session_id"]
+                    or challenge["credential_id"] != credential_id):
+                return False
+            active = session.execute(select(local_approval_sessions)
+                .where(local_approval_sessions.c.session_id == request["session_id"])
+                .where(local_approval_sessions.c.actor_id == request["actor_id"])
+                .where(local_approval_sessions.c.token_digest == token_digest)
+                .where(local_approval_sessions.c.expires_at > now)
+                .where(local_approval_sessions.c.revoked_at.is_(None))
+                .with_for_update()).mappings().one_or_none()
+            if active is None or active["credential_id"] != credential_id:
+                return False
+            credential = session.execute(select(local_approval_credentials)
+                .where(local_approval_credentials.c.credential_id == credential_id)
+                .with_for_update()).mappings().one_or_none()
+            if (credential is None or credential["actor_id"] != request["actor_id"]
+                    or credential["revoked_at"] is not None
+                    or credential["sign_count"] != expected_sign_count):
+                return False
+            session.execute(update(local_approval_credentials)
+                .where(local_approval_credentials.c.credential_id == credential_id)
+                .values(sign_count=new_sign_count))
+            session.execute(update(local_approval_challenges)
+                .where(local_approval_challenges.c.challenge_id == challenge_id)
+                .values(used_at=now))
+            session.execute(update(local_approval_requests)
+                .where(local_approval_requests.c.action_id == action_id)
+                .values(state="APPROVED", approval_id=approval_id, resolved_at=now))
+            return True
+        return self._run(write)
+
+    def deny_request(self, token_digest: bytes, action_id: UUID, now: datetime) -> bool:
+        def write(session: Session) -> bool:
+            request = session.execute(select(local_approval_requests)
+                .where(local_approval_requests.c.action_id == action_id)
+                .with_for_update()).mappings().one_or_none()
+            if request is None or request["state"] != "PENDING" or now >= request["expires_at"]:
+                return False
+            active = session.execute(select(local_approval_sessions.c.token_digest)
+                .where(local_approval_sessions.c.session_id == request["session_id"])
+                .where(local_approval_sessions.c.actor_id == request["actor_id"])
+                .where(local_approval_sessions.c.token_digest == token_digest)
+                .where(local_approval_sessions.c.expires_at > now)
+                .where(local_approval_sessions.c.revoked_at.is_(None))).one_or_none()
+            if active is None:
+                return False
+            session.execute(update(local_approval_requests)
+                .where(local_approval_requests.c.action_id == action_id)
+                .values(state="DENIED", resolved_at=now))
+            return True
+        return self._run(write)

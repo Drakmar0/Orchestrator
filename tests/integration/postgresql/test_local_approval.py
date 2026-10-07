@@ -3,6 +3,7 @@
 from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
+import time
 from hashlib import sha256
 import os
 from uuid import uuid4
@@ -412,3 +413,164 @@ def test_recovery_race_with_grant_consumption_has_one_terminal_state(isolated_v0
     assert (grant["consumed_at"] is not None) != (grant["revoked_at"] is not None)
     assert decision.authorized == (grant["consumed_at"] is not None)
     assert service.resolve_session(token) is None
+
+
+def _approval_parts(database):
+    from sqlalchemy.orm import Session
+    from orchestrator.approval.requests import LocalApprovalService
+    from orchestrator.infrastructure.approval.port import LocalPasskeyApprovalPort
+    from orchestrator.infrastructure.approval.postgresql import PostgreSQLLocalApprovalStore
+    from orchestrator.infrastructure.approval.webauthn_verifier import LocalWebAuthnVerifier
+
+    identity, actor, token, _, private, now = _enrolled_and_logged_in(database)
+    clock = [now]
+    store = PostgreSQLLocalApprovalStore(lambda: Session(database.engine))
+    port = LocalPasskeyApprovalPort(store, lambda: clock[0])
+    approval = LocalApprovalService(store, LocalWebAuthnVerifier(), lambda: clock[0],
+                                    port.notify, origin="http://localhost:8123")
+    return approval, port, actor, token, private, clock
+
+
+def _wait_for_request(approval, token, action_id):
+    for _ in range(200):
+        try:
+            return approval.read_request(token, action_id)
+        except Exception:
+            time.sleep(0.01)
+    pytest.fail("pending approval request did not become visible")
+
+
+def test_exact_pending_request_yields_one_verified_proof(isolated_v02c1b_database):
+    from tests.infrastructure.approval.test_webauthn_verifier import _assertion
+    from orchestrator.authorization.contracts import ActionProposal, ActionOperation, ActionLocality
+
+    approval, port, actor, token, private, clock = _approval_parts(isolated_v02c1b_database)
+    action_id, worker_id = uuid4(), uuid4()
+    proposal = ActionProposal(action_id=action_id, operation=ActionOperation.WORKER_STATUS_READ,
+                              resource_id=worker_id, locality=ActionLocality.LOCAL)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(port.confirm, actor, proposal)
+        pending = _wait_for_request(approval, token, action_id)
+        assert (pending.state, pending.action_id, pending.operation, pending.worker_id) == (
+            "PENDING", action_id, "WORKER_STATUS_READ", worker_id,
+        )
+        other_session_id = uuid4()
+        from orchestrator.authorization.contracts import VerifiedActorContext
+        assert port.confirm(VerifiedActorContext(actor_id=actor.actor_id,
+                                                  session_id=other_session_id), proposal) is None
+        challenge_id, options = approval.begin_assertion(token, action_id)
+        with pytest.raises(Exception):
+            approval.approve(token, action_id, challenge_id,
+                             _assertion(options.challenge, private, uv=False, count=3))
+        approval.approve(token, action_id, challenge_id,
+                         _assertion(options.challenge, private, count=3))
+        proof = future.result(timeout=3)
+    assert proof is not None
+    assert (proof.actor_id, proof.session_id, proof.action_id, proof.resource_id) == (
+        actor.actor_id, actor.session_id, action_id, worker_id,
+    )
+    assert proof.occurred_at == clock[0]
+    with pytest.raises(Exception):
+        approval.approve(token, action_id, challenge_id,
+                         _assertion(options.challenge, private, count=3))
+    assert port.confirm(actor, proposal) is None
+
+
+def test_denial_and_deadline_never_return_a_proof(isolated_v02c1b_database):
+    from orchestrator.authorization.contracts import ActionProposal, ActionOperation, ActionLocality
+
+    approval, port, actor, token, _, clock = _approval_parts(isolated_v02c1b_database)
+    proposal = ActionProposal(action_id=uuid4(), operation=ActionOperation.WORKER_STATUS_READ,
+                              resource_id=uuid4(), locality=ActionLocality.LOCAL)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(port.confirm, actor, proposal)
+        _wait_for_request(approval, token, proposal.action_id)
+        approval.deny(token, proposal.action_id)
+        assert future.result(timeout=3) is None
+    second = proposal.model_copy(update={"action_id": uuid4()})
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(port.confirm, actor, second)
+        _wait_for_request(approval, token, second.action_id)
+        clock[0] += timedelta(seconds=60)
+        port.notify(second.action_id)
+        assert future.result(timeout=3) is None
+    with pytest.raises(Exception):
+        approval.begin_assertion(token, second.action_id)
+
+
+def test_concurrent_assertions_approve_exactly_once(isolated_v02c1b_database):
+    from tests.infrastructure.approval.test_webauthn_verifier import _assertion
+    from orchestrator.authorization.contracts import ActionProposal, ActionOperation, ActionLocality
+    from orchestrator.infrastructure.authorization.postgresql import authorization_grants
+
+    approval, port, actor, token, private, _ = _approval_parts(isolated_v02c1b_database)
+    proposal = ActionProposal(action_id=uuid4(), operation=ActionOperation.WORKER_STATUS_READ,
+                              resource_id=uuid4(), locality=ActionLocality.LOCAL)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        confirmation = pool.submit(port.confirm, actor, proposal)
+        _wait_for_request(approval, token, proposal.action_id)
+        challenge_a, options_a = approval.begin_assertion(token, proposal.action_id)
+        challenge_b, options_b = approval.begin_assertion(token, proposal.action_id)
+        barrier = Barrier(2)
+
+        def approve(challenge_id, options):
+            barrier.wait()
+            try:
+                approval.approve(token, proposal.action_id, challenge_id,
+                                 _assertion(options.challenge, private, count=3))
+                return True
+            except Exception:
+                return False
+
+        attempts = (pool.submit(approve, challenge_a, options_a),
+                    pool.submit(approve, challenge_b, options_b))
+        assert sum(attempt.result(timeout=5) for attempt in attempts) == 1
+        assert confirmation.result(timeout=3) is not None
+    with isolated_v02c1b_database.connect() as connection:
+        assert connection.execute(select(authorization_grants).where(
+            authorization_grants.c.action_id == proposal.action_id,
+        )).all() == []
+
+
+def test_grant_issue_failure_leaves_approved_request_without_replay(isolated_v02c1b_database):
+    from tests.infrastructure.approval.test_webauthn_verifier import _assertion
+    from orchestrator.authorization.contracts import (
+        ActionProposal, ActionOperation, ActionLocality, AuthorizationError,
+        AuthorizationErrorCode,
+    )
+    from orchestrator.authorization.service import ActionAuthorizationService
+
+    approval, port, actor, token, private, clock = _approval_parts(isolated_v02c1b_database)
+    proposal = ActionProposal(action_id=uuid4(), operation=ActionOperation.WORKER_STATUS_READ,
+                              resource_id=uuid4(), locality=ActionLocality.LOCAL)
+
+    class FailedIssue:
+        def __init__(self):
+            self.issues = 0
+
+        def issue(self, grant):
+            self.issues += 1
+            raise RuntimeError("private database failure")
+
+        def record_denied(self, *args):
+            pass
+
+    class NoWorkerRead:
+        def get(self, worker_id):
+            pytest.fail("worker must not be read before grant consumption")
+
+    store = FailedIssue()
+    service = ActionAuthorizationService(port, store, NoWorkerRead(), lambda: clock[0], uuid4)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(service.request_grant, actor, proposal)
+        _wait_for_request(approval, token, proposal.action_id)
+        challenge_id, options = approval.begin_assertion(token, proposal.action_id)
+        approval.approve(token, proposal.action_id, challenge_id,
+                         _assertion(options.challenge, private, count=3))
+        with pytest.raises(AuthorizationError) as error:
+            future.result(timeout=3)
+    assert error.value.code is AuthorizationErrorCode.AUDIT_FAILURE
+    assert approval.read_request(token, proposal.action_id).state == "APPROVED"
+    with pytest.raises(AuthorizationError):
+        service.request_grant(actor, proposal)
+    assert store.issues == 1
