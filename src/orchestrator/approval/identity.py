@@ -185,6 +185,16 @@ class LocalIdentityService:
         return VerifiedActorContext(actor_id=row[0], session_id=row[1]) if row else None
 
     @_sanitized
+    def verify_csrf(self, token: str, csrf: str) -> bool:
+        if not isinstance(token, str) or not token or not isinstance(csrf, str) or not csrf:
+            return False
+        return self._store.verify_session_csrf(_digest(token), _digest(csrf), self._now())
+
+    @property
+    def origin(self) -> str:
+        return self._origin
+
+    @_sanitized
     def logout(self, token: str) -> None:
         now = self._now()
         if isinstance(token, str) and token:

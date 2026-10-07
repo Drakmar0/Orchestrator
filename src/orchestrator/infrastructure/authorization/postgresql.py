@@ -105,8 +105,41 @@ _Result = TypeVar("_Result")
 class PostgreSQLAuthorizationStore:
     """Each public operation owns one short, durable transaction."""
 
-    def __init__(self, session_factory: Callable[[], Session]) -> None:
+    def __init__(
+        self, session_factory: Callable[[], Session], *,
+        require_local_session: bool = False,
+    ) -> None:
         self._session_factory = session_factory
+        self._require_local_session = require_local_session
+
+    @staticmethod
+    def _active_local_session(
+        session: Session, actor_id: UUID, session_id: UUID, now: datetime,
+    ) -> bool:
+        # Import here: the local approval schema depends on the C1 grant tables.
+        from orchestrator.infrastructure.approval.postgresql import (
+            local_approval_actors, local_approval_credentials,
+            local_approval_sessions,
+        )
+
+        actor = session.execute(select(local_approval_actors.c.actor_id)
+            .where(local_approval_actors.c.actor_id == actor_id)
+            .with_for_update()).one_or_none()
+        if actor is None:
+            return False
+        active = session.execute(select(local_approval_sessions.c.credential_id)
+            .where(local_approval_sessions.c.session_id == session_id)
+            .where(local_approval_sessions.c.actor_id == actor_id)
+            .where(local_approval_sessions.c.issued_at <= now)
+            .where(local_approval_sessions.c.expires_at > now)
+            .where(local_approval_sessions.c.revoked_at.is_(None))
+            .with_for_update()).one_or_none()
+        if active is None:
+            return False
+        credential = session.execute(select(local_approval_credentials.c.revoked_at)
+            .where(local_approval_credentials.c.credential_id == active.credential_id)
+            .where(local_approval_credentials.c.actor_id == actor_id)).one_or_none()
+        return credential is not None and credential.revoked_at is None
 
     def _run(self, operation: Callable[[Session], _Result]) -> _Result:
         session: Session | None = None
@@ -160,6 +193,24 @@ class PostgreSQLAuthorizationStore:
         if grant.consumed_at is not None or grant.revoked_at is not None:
             raise AuthorizationError(AuthorizationErrorCode.GRANT_DENIED) from None
         def write(session: Session) -> None:
+            if self._require_local_session:
+                from orchestrator.infrastructure.approval.postgresql import local_approval_requests
+
+                request = session.execute(select(local_approval_requests)
+                    .where(local_approval_requests.c.action_id == grant.action_id)
+                    .with_for_update()).mappings().one_or_none()
+                if (request is None or request["state"] != "APPROVED"
+                    or request["approval_id"] != grant.approval_id
+                    or request["actor_id"] != grant.actor_id
+                    or request["session_id"] != grant.session_id
+                    or request["worker_id"] != grant.resource_id
+                    or request["operation"] != grant.operation.value
+                    or request["resolved_at"] is None
+                    or request["resolved_at"] > grant.issued_at
+                    or not self._active_local_session(
+                        session, grant.actor_id, grant.session_id, grant.issued_at,
+                    )):
+                    raise ValueError("local grant scope unavailable")
             session.execute(insert(authorization_grants).values(
                 grant_id=grant.grant_id, approval_id=grant.approval_id,
                 action_id=grant.action_id, actor_id=grant.actor_id,
@@ -181,6 +232,11 @@ class PostgreSQLAuthorizationStore:
         require_utc_datetime(now)
 
         def write(session: Session) -> AuthorizationDecision:
+            local_session_active = (
+                not self._require_local_session or self._active_local_session(
+                    session, actor.actor_id, actor.session_id, now,
+                )
+            )
             row = session.execute(
                 select(authorization_grants)
                 .where(authorization_grants.c.grant_id == grant_id)
@@ -203,6 +259,8 @@ class PostgreSQLAuthorizationStore:
                 ):
                     reason = AuthorizationReason.SCOPE_MISMATCH
                 elif row["revoked_at"] is not None:
+                    reason = AuthorizationReason.REVOKED
+                elif not local_session_active:
                     reason = AuthorizationReason.REVOKED
                 elif row["consumed_at"] is not None:
                     reason = AuthorizationReason.CONSUMED

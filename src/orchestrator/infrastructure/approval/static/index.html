@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="es">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Orchestrator local</title>
+<h1>Orchestrator local</h1>
+<p>Esta ventana sólo permite consultar una vez el estado de un Worker local.</p>
+<section>
+  <h2>Primer registro</h2>
+  <label>Código mostrado en la ventana iniciadora <input id="enrollment-code" autocomplete="off"></label>
+  <button id="enroll">Registrar clave de acceso</button>
+  <p id="recovery-key"></p>
+</section>
+<section>
+  <h2>Iniciar sesión</h2>
+  <label>Identificador de clave de acceso <input id="credential-id" autocomplete="off"></label>
+  <button id="login">Entrar con clave de acceso</button>
+  <button id="logout">Cerrar sesión</button>
+</section>
+<section>
+  <h2>Lectura de Worker</h2>
+  <label>Worker ID <input id="worker-id" autocomplete="off"></label>
+  <button id="start">Solicitar lectura</button>
+  <p>Acción exacta: <output id="action-id"></output></p>
+  <p>Worker exacto: <output id="scope-worker-id"></output></p>
+  <p>Estado: <output id="request-state"></output></p>
+  <button id="approve">Aprobar esta acción con clave de acceso</button>
+  <button id="deny">Denegar</button>
+  <pre id="result"></pre>
+</section>
+<p id="message" role="status"></p>
+<script src="/app.js" defer></script>
+</html>

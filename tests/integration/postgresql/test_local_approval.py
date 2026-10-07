@@ -574,3 +574,44 @@ def test_grant_issue_failure_leaves_approved_request_without_replay(isolated_v02
     with pytest.raises(AuthorizationError):
         service.request_grant(actor, proposal)
     assert store.issues == 1
+
+
+def test_session_guard_denies_grant_after_recovery(isolated_v02c1b_database):
+    from sqlalchemy.orm import Session
+    from tests.infrastructure.approval.test_webauthn_verifier import _registration
+    from orchestrator.authorization.contracts import (
+        ActionGrant, ActionOperation, ActionLocality, AuthorizationError,
+    )
+    from orchestrator.infrastructure.authorization.postgresql import (
+        PostgreSQLAuthorizationStore, authorization_grants,
+    )
+
+    identity, actor, _, recovery_key, _, now = _enrolled_and_logged_in(isolated_v02c1b_database)
+    action_id, approval_id, worker_id = uuid4(), uuid4(), uuid4()
+    tables = LOCAL_APPROVAL_METADATA.tables
+    with isolated_v02c1b_database.engine.begin() as connection:
+        connection.execute(insert(tables["local_approval_requests"]).values(
+            action_id=action_id, actor_id=actor.actor_id, session_id=actor.session_id,
+            operation="WORKER_STATUS_READ", worker_id=worker_id, state="APPROVED",
+            created_at=now, expires_at=now + timedelta(seconds=60),
+            resolved_at=now, approval_id=approval_id,
+        ))
+    challenge_id, options = identity.begin_recovery(recovery_key)
+    response, _ = _registration(options.challenge, credential_id=b"guarded-replacement")
+    identity.recover_local_actor(recovery_key, response, challenge_id)
+    store = PostgreSQLAuthorizationStore(
+        lambda: Session(isolated_v02c1b_database.engine), require_local_session=True,
+    )
+    grant = ActionGrant(
+        grant_id=uuid4(), approval_id=approval_id, action_id=action_id,
+        actor_id=actor.actor_id, session_id=actor.session_id,
+        operation=ActionOperation.WORKER_STATUS_READ, resource_id=worker_id,
+        locality=ActionLocality.LOCAL, issued_at=now,
+        expires_at=now + timedelta(minutes=5), consumed_at=None, revoked_at=None,
+    )
+    with pytest.raises(AuthorizationError):
+        store.issue(grant)
+    with isolated_v02c1b_database.connect() as connection:
+        assert connection.execute(select(authorization_grants).where(
+            authorization_grants.c.action_id == action_id,
+        )).all() == []

@@ -69,6 +69,10 @@ class LocalApprovalService:
         self._notifier = notifier
         self._origin = origin
 
+    @property
+    def origin(self) -> str:
+        return self._origin
+
     def _now(self) -> datetime:
         value = self._clock()
         if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() != timedelta(0):

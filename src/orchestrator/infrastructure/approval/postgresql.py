@@ -364,6 +364,24 @@ class PostgreSQLLocalApprovalStore:
             return row.actor_id, row.session_id
         return self._run(read)
 
+    def verify_session_csrf(
+        self, token_digest: bytes, csrf_digest: bytes, now: datetime,
+    ) -> bool:
+        def read(session: Session) -> bool:
+            row = session.execute(select(
+                local_approval_sessions.c.token_digest,
+                local_approval_sessions.c.csrf_digest,
+            ).join(local_approval_credentials,
+                   local_approval_sessions.c.credential_id == local_approval_credentials.c.credential_id)
+             .where(local_approval_sessions.c.token_digest == token_digest)
+             .where(local_approval_sessions.c.expires_at > now)
+             .where(local_approval_sessions.c.revoked_at.is_(None))
+             .where(local_approval_credentials.c.revoked_at.is_(None))
+             .where(local_approval_sessions.c.actor_id == local_approval_credentials.c.actor_id)).one_or_none()
+            return bool(row and hmac.compare_digest(bytes(row.token_digest), token_digest)
+                        and hmac.compare_digest(bytes(row.csrf_digest), csrf_digest))
+        return self._run(read)
+
     def logout(self, token_digest: bytes, now: datetime) -> None:
         def write(session: Session) -> None:
             session.execute(update(local_approval_sessions)
@@ -647,13 +665,13 @@ class PostgreSQLLocalApprovalStore:
                 .with_for_update()).mappings().one_or_none()
             if challenge is None:
                 return False
-            session.execute(update(local_approval_credentials)
-                .where(local_approval_credentials.c.actor_id == actor_id)
-                .where(local_approval_credentials.c.revoked_at.is_(None))
-                .values(revoked_at=now))
             session.execute(update(local_approval_sessions)
                 .where(local_approval_sessions.c.actor_id == actor_id)
                 .where(local_approval_sessions.c.revoked_at.is_(None))
+                .values(revoked_at=now))
+            session.execute(update(local_approval_credentials)
+                .where(local_approval_credentials.c.actor_id == actor_id)
+                .where(local_approval_credentials.c.revoked_at.is_(None))
                 .values(revoked_at=now))
             grants = session.execute(select(authorization_grants)
                 .where(authorization_grants.c.actor_id == actor_id)
