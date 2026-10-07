@@ -1,6 +1,7 @@
 """Loopback HTTP is a narrow, session-bound human approval surface."""
 
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -165,3 +166,114 @@ def test_live_c1_service_cannot_be_composed_with_unguarded_grants():
     )
     with pytest.raises(ValueError, match="local session guard required"):
         create_local_approval_app(Identity(), Approval(), actions)
+
+
+class InteractiveIdentity(Identity):
+    def __init__(self):
+        super().__init__()
+        self.calls = []
+        self.options = SimpleNamespace(public_options_json='{"challenge":"AA"}')
+
+    def begin_recovery(self, key):
+        self.calls.append(("begin_recovery", key))
+        return uuid4(), self.options
+
+    def recover_local_actor(self, key, response, challenge_id):
+        self.calls.append(("recover_local_actor", key, response, challenge_id))
+        return "rotated-recovery-key"
+
+    def begin_sensitive_operation(self, token, purpose):
+        self.calls.append(("begin_sensitive_operation", token, purpose))
+        return uuid4(), self.options
+
+    def begin_add_credential(self, token, challenge_id, response):
+        self.calls.append(("begin_add_credential", token, challenge_id, response))
+        return uuid4(), self.options
+
+    def finish_add_credential(self, token, challenge_id, response):
+        self.calls.append(("finish_add_credential", token, challenge_id, response))
+
+    def revoke_credential(self, token, challenge_id, response, credential_id):
+        self.calls.append(("revoke_credential", token, challenge_id, response, credential_id))
+
+
+def test_local_recovery_requires_origin_and_exact_body_and_returns_rotated_key():
+    from orchestrator.infrastructure.approval.local_http import create_local_approval_app
+
+    identity = InteractiveIdentity()
+    with TestClient(create_local_approval_app(identity, Approval(), Actions()),
+                    base_url=ORIGIN) as client:
+        assert client.post("/api/recovery/begin", json={"recovery_key": "private"}).status_code == 403
+        assert client.post("/api/recovery/begin", json={
+            "recovery_key": "private", "actor_id": str(uuid4()),
+        }, headers={"origin": ORIGIN}).status_code == 400
+        assert identity.calls == []
+        started = client.post("/api/recovery/begin", json={"recovery_key": "private"},
+                              headers={"origin": ORIGIN})
+        assert started.status_code == 200
+        assert "private" not in started.text
+        challenge_id = started.json()["challenge_id"]
+        finished = client.post("/api/recovery/complete", json={
+            "recovery_key": "private", "challenge_id": challenge_id,
+            "response": {"id": "replacement"},
+        }, headers={"origin": ORIGIN})
+        assert finished.status_code == 200
+        assert finished.json() == {"recovery_key": "rotated-recovery-key"}
+    assert identity.calls[0] == ("begin_recovery", "private")
+    assert identity.calls[1][:2] == ("recover_local_actor", "private")
+
+
+def test_local_key_management_requires_session_csrf_and_fresh_assertions():
+    from orchestrator.infrastructure.approval.local_http import create_local_approval_app
+
+    identity = InteractiveIdentity()
+    headers = {"origin": ORIGIN, "x-orchestrator-csrf": "csrf-secret"}
+    with TestClient(create_local_approval_app(identity, Approval(), Actions()),
+                    base_url=ORIGIN) as client:
+        assert client.post("/api/credentials/add/assertion", json={},
+                           headers=headers).status_code == 401
+        client.cookies.set("orchestrator_session", "opaque-session")
+        assert client.post("/api/credentials/add/assertion", json={},
+                           headers={"origin": ORIGIN}).status_code == 403
+        added_assertion = client.post("/api/credentials/add/assertion", json={},
+                                      headers=headers)
+        assert added_assertion.status_code == 200
+        assert identity.calls[-1] == ("begin_sensitive_operation", "opaque-session", "ADD_KEY")
+        registration = client.post("/api/credentials/add/begin", json={
+            "challenge_id": added_assertion.json()["challenge_id"],
+            "response": {"id": "fresh-assertion"},
+        }, headers=headers)
+        assert registration.status_code == 200
+        completed = client.post("/api/credentials/add/complete", json={
+            "challenge_id": registration.json()["challenge_id"],
+            "response": {"id": "new-passkey"},
+        }, headers=headers)
+        assert completed.status_code == 200
+        assert completed.json() == {"state": "ADDED"}
+        revoke_assertion = client.post("/api/credentials/revoke/assertion", json={},
+                                       headers=headers)
+        assert revoke_assertion.status_code == 200
+        assert identity.calls[-1] == ("begin_sensitive_operation", "opaque-session", "REVOKE_KEY")
+        revoked = client.post("/api/credentials/revoke", json={
+            "challenge_id": revoke_assertion.json()["challenge_id"],
+            "response": {"id": "fresh-assertion"}, "credential_id": "YQ",
+        }, headers=headers)
+        assert revoked.status_code == 200
+        assert revoked.json() == {"state": "REVOKED"}
+    assert identity.calls[-1][-1] == b"a"
+
+
+def test_local_page_exposes_recovery_key_management_and_operation_scope():
+    with TestClient(_app(), base_url=ORIGIN) as client:
+        page = client.get("/").text
+        script = client.get("/app.js").text
+        client.cookies.set("orchestrator_session", "opaque-session")
+        started = client.post("/api/actions", json={"worker_id": str(uuid4())},
+                              headers={"origin": ORIGIN, "x-orchestrator-csrf": "csrf-secret"})
+    assert "id=\"recovery-key-input\"" in page
+    assert "id=\"add-key\"" in page and "id=\"revoke-key\"" in page
+    assert "id=\"scope-operation\"" in page
+    assert "navigator.credentials.create" in script
+    assert "navigator.credentials.get" in script
+    assert started.status_code == 202
+    assert started.json()["operation"] == "WORKER_STATUS_READ"

@@ -5,6 +5,8 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 import time
 from hashlib import sha256
+from base64 import urlsafe_b64decode
+import json
 import os
 from uuid import uuid4
 
@@ -102,6 +104,13 @@ def _fresh_identity_service(database, clock):
     from orchestrator.infrastructure.approval.postgresql import PostgreSQLLocalApprovalStore
     from orchestrator.infrastructure.approval.webauthn_verifier import LocalWebAuthnVerifier
 
+    _clear_local_approval(database)
+    store = PostgreSQLLocalApprovalStore(lambda: Session(database.engine))
+    return LocalIdentityService(store, LocalWebAuthnVerifier(), clock, os.urandom,
+                                origin="http://localhost:8123")
+
+
+def _clear_local_approval(database):
     tables = LOCAL_APPROVAL_METADATA.tables
     with database.engine.begin() as connection:
         for name in (
@@ -109,9 +118,130 @@ def _fresh_identity_service(database, clock):
             "local_approval_credentials", "local_approval_actors", "local_approval_bootstrap",
         ):
             connection.execute(delete(tables[name]))
-    store = PostgreSQLLocalApprovalStore(lambda: Session(database.engine))
-    return LocalIdentityService(store, LocalWebAuthnVerifier(), clock, os.urandom,
-                                origin="http://localhost:8123")
+
+
+def _http_challenge(options):
+    encoded = options["challenge"]
+    return urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
+
+
+def test_loopback_recovery_rotates_key_and_invalidates_old_session(isolated_v02c1b_database):
+    from sqlalchemy.orm import Session
+    from starlette.testclient import TestClient
+    from tests.infrastructure.approval.test_webauthn_verifier import _assertion, _registration
+    from orchestrator.infrastructure.approval.host import compose_local_approval_app
+
+    now = datetime(2026, 10, 6, 12, tzinfo=timezone.utc)
+    _clear_local_approval(isolated_v02c1b_database)
+    app = compose_local_approval_app(
+        lambda: Session(isolated_v02c1b_database.engine), object(), 8123,
+        clock=lambda: now,
+    )
+    identity = app.state.identity
+    code, challenge_id, options = identity.start_first_enrollment()
+    original_response, original_private = _registration(options.challenge)
+    _, recovery_key = identity.finish_first_enrollment(code, original_response, challenge_id)
+    login_id, login_options = identity.begin_login(b"controlled-credential-id")
+    _, old_token, _ = identity.finish_login(
+        login_id, _assertion(login_options.challenge, original_private),
+    )
+
+    headers = {"origin": "http://localhost:8123"}
+    with TestClient(app, base_url="http://localhost:8123") as client:
+        started = client.post("/api/recovery/begin", json={"recovery_key": recovery_key},
+                              headers=headers)
+        assert started.status_code == 200
+        replacement_response, replacement_private = _registration(
+            _http_challenge(started.json()["options"]),
+            credential_id=b"replacement-credential-id",
+        )
+        finished = client.post("/api/recovery/complete", json={
+            "recovery_key": recovery_key,
+            "challenge_id": started.json()["challenge_id"],
+            "response": json.loads(replacement_response),
+        }, headers=headers)
+        assert finished.status_code == 200
+        rotated_key = finished.json()["recovery_key"]
+        assert rotated_key != recovery_key
+        assert recovery_key not in finished.text
+        assert client.post("/api/recovery/begin", json={"recovery_key": recovery_key},
+                           headers=headers).status_code == 403
+
+    assert identity.resolve_session(old_token) is None
+    with pytest.raises(Exception):
+        identity.begin_login(b"controlled-credential-id")
+    new_id, new_options = identity.begin_login(b"replacement-credential-id")
+    identity.finish_login(new_id, _assertion(
+        new_options.challenge, replacement_private,
+        credential_id=b"replacement-credential-id",
+    ))
+
+
+def test_loopback_add_and_revoke_key_require_fresh_verified_assertions(isolated_v02c1b_database):
+    from sqlalchemy.orm import Session
+    from starlette.testclient import TestClient
+    from tests.infrastructure.approval.test_webauthn_verifier import _assertion, _registration
+    from orchestrator.infrastructure.approval.host import compose_local_approval_app
+
+    now = datetime(2026, 10, 6, 12, tzinfo=timezone.utc)
+    _clear_local_approval(isolated_v02c1b_database)
+    app = compose_local_approval_app(
+        lambda: Session(isolated_v02c1b_database.engine), object(), 8123,
+        clock=lambda: now,
+    )
+    identity = app.state.identity
+    code, enrollment_id, enrollment_options = identity.start_first_enrollment()
+    original_response, original_private = _registration(enrollment_options.challenge)
+    identity.finish_first_enrollment(code, original_response, enrollment_id)
+    login_id, login_options = identity.begin_login(b"controlled-credential-id")
+    _, token, csrf = identity.finish_login(
+        login_id, _assertion(login_options.challenge, original_private),
+    )
+
+    headers = {"origin": "http://localhost:8123", "x-orchestrator-csrf": csrf}
+    with TestClient(app, base_url="http://localhost:8123") as client:
+        client.cookies.set("orchestrator_session", token)
+        assert client.post("/api/credentials/add/assertion", json={},
+                           headers={"origin": headers["origin"]}).status_code == 403
+        assertion = client.post("/api/credentials/add/assertion", json={}, headers=headers)
+        assert assertion.status_code == 200
+        started = client.post("/api/credentials/add/begin", json={
+            "challenge_id": assertion.json()["challenge_id"],
+            "response": json.loads(_assertion(
+                _http_challenge(assertion.json()["options"]), original_private, count=3,
+            )),
+        }, headers=headers)
+        assert started.status_code == 200
+        additional_response, additional_private = _registration(
+            _http_challenge(started.json()["options"]),
+            credential_id=b"additional-credential-id",
+        )
+        assert client.post("/api/credentials/add/complete", json={
+            "challenge_id": started.json()["challenge_id"],
+            "response": json.loads(additional_response),
+        }, headers=headers).status_code == 200
+        revoke_assertion = client.post("/api/credentials/revoke/assertion", json={},
+                                       headers=headers)
+        assert revoke_assertion.status_code == 200
+        from webauthn.helpers import bytes_to_base64url
+        revoked = client.post("/api/credentials/revoke", json={
+            "challenge_id": revoke_assertion.json()["challenge_id"],
+            "response": json.loads(_assertion(
+                _http_challenge(revoke_assertion.json()["options"]),
+                original_private, count=4,
+            )),
+            "credential_id": bytes_to_base64url(b"controlled-credential-id"),
+        }, headers=headers)
+        assert revoked.status_code == 200
+
+    assert identity.resolve_session(token) is None
+    with pytest.raises(Exception):
+        identity.begin_login(b"controlled-credential-id")
+    new_id, new_options = identity.begin_login(b"additional-credential-id")
+    identity.finish_login(new_id, _assertion(
+        new_options.challenge, additional_private,
+        credential_id=b"additional-credential-id",
+    ))
 
 
 def test_first_enrollment_login_replay_expiry_and_logout(isolated_v02c1b_database):

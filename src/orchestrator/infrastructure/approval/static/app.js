@@ -55,6 +55,28 @@ async function enroll() {
   localStorage.setItem("orchestrator_credential_id", credential_id);
   $("credential-id").value = credential_id;
   $("recovery-key").textContent = "Guarda esta clave de recuperación ahora: " + result.recovery_key;
+  $("enrollment-code").value = "";
+}
+
+async function recover() {
+  const recovery_key = $("recovery-key-input").value;
+  const started = await api("/api/recovery/begin", {recovery_key}, false);
+  const credential = await navigator.credentials.create({
+    publicKey: optionsForBrowser(started.options, true),
+  });
+  const result = await api("/api/recovery/complete", {
+    recovery_key, challenge_id: started.challenge_id, response: credential.toJSON(),
+  }, false);
+  const credential_id = toBase64url(credential.rawId);
+  localStorage.setItem("orchestrator_credential_id", credential_id);
+  $("credential-id").value = credential_id;
+  $("recovery-key-input").value = "";
+  $("recovery-key").textContent = "Guarda la nueva clave de recuperación ahora: " + result.recovery_key;
+  csrf = null;
+  action_id = null;
+  if (poller) clearInterval(poller);
+  poller = null;
+  $("message").textContent = "Acceso recuperado. Inicia sesión con la nueva clave.";
 }
 
 async function login() {
@@ -71,10 +93,48 @@ async function login() {
   $("message").textContent = "Sesión local iniciada.";
 }
 
+async function addKey() {
+  const assertion = await api("/api/credentials/add/assertion", {});
+  const verified = await navigator.credentials.get({
+    publicKey: optionsForBrowser(assertion.options, false),
+  });
+  const started = await api("/api/credentials/add/begin", {
+    challenge_id: assertion.challenge_id, response: verified.toJSON(),
+  });
+  const credential = await navigator.credentials.create({
+    publicKey: optionsForBrowser(started.options, true),
+  });
+  await api("/api/credentials/add/complete", {
+    challenge_id: started.challenge_id, response: credential.toJSON(),
+  });
+  $("added-credential-id").textContent = toBase64url(credential.rawId);
+  $("message").textContent = "Clave agregada. Guarda su identificador para iniciar sesión con ella.";
+}
+
+async function revokeKey() {
+  const credential_id = $("revoke-credential-id").value;
+  const assertion = await api("/api/credentials/revoke/assertion", {});
+  const verified = await navigator.credentials.get({
+    publicKey: optionsForBrowser(assertion.options, false),
+  });
+  await api("/api/credentials/revoke", {
+    challenge_id: assertion.challenge_id,
+    response: verified.toJSON(), credential_id,
+  });
+  $("revoke-credential-id").value = "";
+  if (credential_id === $("credential-id").value) {
+    csrf = null;
+    localStorage.removeItem("orchestrator_credential_id");
+    $("credential-id").value = "";
+  }
+  $("message").textContent = "Clave revocada. Inicia sesión de nuevo si tu sesión fue invalidada.";
+}
+
 async function start() {
   const result = await api("/api/actions", {worker_id: $("worker-id").value});
   action_id = result.action_id;
   $("action-id").textContent = action_id;
+  $("scope-operation").textContent = result.operation;
   $("scope-worker-id").textContent = result.worker_id;
   $("request-state").textContent = result.state;
   $("result").textContent = "";
@@ -86,6 +146,7 @@ async function poll() {
   if (!action_id) return;
   try {
     const status = await api(`/api/actions/${action_id}`);
+    $("scope-operation").textContent = status.operation;
     $("request-state").textContent = status.state;
     if (status.result) $("result").textContent = JSON.stringify(status.result, null, 2);
     if (["COMPLETED", "FAILED", "RESULT_UNCERTAIN", "DENIED", "EXPIRED"].includes(status.state)) {
@@ -129,6 +190,12 @@ function bind(id, operation) {
 
 $("credential-id").value = localStorage.getItem("orchestrator_credential_id") || "";
 bind("enroll", enroll);
+bind("recover", recover);
+bind("add-key", addKey);
+bind("revoke-key", revokeKey);
+$("hide-recovery-key").addEventListener("click", () => {
+  $("recovery-key").textContent = "";
+});
 bind("login", login);
 bind("start", start);
 bind("approve", approve);

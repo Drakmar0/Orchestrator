@@ -166,6 +166,73 @@ async def _login_complete(request: Request) -> Response:
     return result
 
 
+async def _recovery_begin(request: Request) -> Response:
+    data = await _body(request, {"recovery_key"})
+    challenge_id, options = request.app.state.identity.begin_recovery(
+        _text(data["recovery_key"]),
+    )
+    return JSONResponse({"challenge_id": str(challenge_id),
+                         "options": json.loads(options.public_options_json)})
+
+
+async def _recovery_complete(request: Request) -> Response:
+    data = await _body(request, {"recovery_key", "challenge_id", "response"})
+    rotated_key = request.app.state.identity.recover_local_actor(
+        _text(data["recovery_key"]), json.dumps(data["response"]),
+        _uuid(data["challenge_id"]),
+    )
+    result = JSONResponse({"recovery_key": rotated_key})
+    result.delete_cookie(_COOKIE, path="/")
+    return result
+
+
+async def _sensitive_assertion(request: Request, purpose: str) -> Response:
+    token, _ = _session(request, mutate=True)
+    await _body(request, set())
+    challenge_id, options = request.app.state.identity.begin_sensitive_operation(
+        token, purpose,
+    )
+    return JSONResponse({"challenge_id": str(challenge_id),
+                         "options": json.loads(options.public_options_json)})
+
+
+async def _add_key_assertion(request: Request) -> Response:
+    return await _sensitive_assertion(request, "ADD_KEY")
+
+
+async def _add_key_begin(request: Request) -> Response:
+    token, _ = _session(request, mutate=True)
+    data = await _body(request, {"challenge_id", "response"})
+    challenge_id, options = request.app.state.identity.begin_add_credential(
+        token, _uuid(data["challenge_id"]), json.dumps(data["response"]),
+    )
+    return JSONResponse({"challenge_id": str(challenge_id),
+                         "options": json.loads(options.public_options_json)})
+
+
+async def _add_key_complete(request: Request) -> Response:
+    token, _ = _session(request, mutate=True)
+    data = await _body(request, {"challenge_id", "response"})
+    request.app.state.identity.finish_add_credential(
+        token, _uuid(data["challenge_id"]), json.dumps(data["response"]),
+    )
+    return JSONResponse({"state": "ADDED"})
+
+
+async def _revoke_key_assertion(request: Request) -> Response:
+    return await _sensitive_assertion(request, "REVOKE_KEY")
+
+
+async def _revoke_key(request: Request) -> Response:
+    token, _ = _session(request, mutate=True)
+    data = await _body(request, {"challenge_id", "response", "credential_id"})
+    request.app.state.identity.revoke_credential(
+        token, _uuid(data["challenge_id"]), json.dumps(data["response"]),
+        _bytes(data["credential_id"]),
+    )
+    return JSONResponse({"state": "REVOKED"})
+
+
 async def _logout(request: Request) -> Response:
     token, _ = _session(request, mutate=True)
     await _body(request, set())
@@ -220,7 +287,9 @@ async def _start_action(request: Request) -> Response:
     request.app.state.operations[proposal.action_id] = operation
     asyncio.create_task(_execute(request.app, operation))
     return JSONResponse({"action_id": str(proposal.action_id),
-                         "worker_id": str(worker_id), "state": "PENDING"}, status_code=202)
+                         "worker_id": str(worker_id),
+                         "operation": proposal.operation.value,
+                         "state": "PENDING"}, status_code=202)
 
 
 async def _read_action(request: Request) -> Response:
@@ -308,6 +377,13 @@ def create_local_approval_app(
         Route("/api/enrollment/complete", _enroll, methods=["POST"]),
         Route("/api/login/begin", _login_begin, methods=["POST"]),
         Route("/api/login/complete", _login_complete, methods=["POST"]),
+        Route("/api/recovery/begin", _recovery_begin, methods=["POST"]),
+        Route("/api/recovery/complete", _recovery_complete, methods=["POST"]),
+        Route("/api/credentials/add/assertion", _add_key_assertion, methods=["POST"]),
+        Route("/api/credentials/add/begin", _add_key_begin, methods=["POST"]),
+        Route("/api/credentials/add/complete", _add_key_complete, methods=["POST"]),
+        Route("/api/credentials/revoke/assertion", _revoke_key_assertion, methods=["POST"]),
+        Route("/api/credentials/revoke", _revoke_key, methods=["POST"]),
         Route("/api/logout", _logout, methods=["POST"]),
         Route("/api/actions", _start_action, methods=["POST"]),
         Route("/api/actions/{action_id}", _read_action),
