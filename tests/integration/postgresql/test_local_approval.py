@@ -442,6 +442,10 @@ def _wait_for_request(approval, token, action_id):
 
 def test_exact_pending_request_yields_one_verified_proof(isolated_v02c1b_database):
     from tests.infrastructure.approval.test_webauthn_verifier import _assertion
+    from sqlalchemy.orm import Session
+    from orchestrator.approval.identity import LocalIdentityService
+    from orchestrator.infrastructure.approval.postgresql import PostgreSQLLocalApprovalStore
+    from orchestrator.infrastructure.approval.webauthn_verifier import LocalWebAuthnVerifier
     from orchestrator.authorization.contracts import ActionProposal, ActionOperation, ActionLocality
 
     approval, port, actor, token, private, clock = _approval_parts(isolated_v02c1b_database)
@@ -454,6 +458,17 @@ def test_exact_pending_request_yields_one_verified_proof(isolated_v02c1b_databas
         assert (pending.state, pending.action_id, pending.operation, pending.worker_id) == (
             "PENDING", action_id, "WORKER_STATUS_READ", worker_id,
         )
+        second_identity = LocalIdentityService(
+            PostgreSQLLocalApprovalStore(lambda: Session(isolated_v02c1b_database.engine)),
+            LocalWebAuthnVerifier(), lambda: clock[0], os.urandom,
+            origin="http://localhost:8123",
+        )
+        second_login_id, second_options = second_identity.begin_login(b"controlled-credential-id")
+        _, other_token, _ = second_identity.finish_login(
+            second_login_id, _assertion(second_options.challenge, private, count=3),
+        )
+        with pytest.raises(Exception):
+            approval.begin_assertion(other_token, action_id)
         other_session_id = uuid4()
         from orchestrator.authorization.contracts import VerifiedActorContext
         assert port.confirm(VerifiedActorContext(actor_id=actor.actor_id,
@@ -461,9 +476,9 @@ def test_exact_pending_request_yields_one_verified_proof(isolated_v02c1b_databas
         challenge_id, options = approval.begin_assertion(token, action_id)
         with pytest.raises(Exception):
             approval.approve(token, action_id, challenge_id,
-                             _assertion(options.challenge, private, uv=False, count=3))
+                             _assertion(options.challenge, private, uv=False, count=4))
         approval.approve(token, action_id, challenge_id,
-                         _assertion(options.challenge, private, count=3))
+                         _assertion(options.challenge, private, count=4))
         proof = future.result(timeout=3)
     assert proof is not None
     assert (proof.actor_id, proof.session_id, proof.action_id, proof.resource_id) == (
@@ -472,7 +487,7 @@ def test_exact_pending_request_yields_one_verified_proof(isolated_v02c1b_databas
     assert proof.occurred_at == clock[0]
     with pytest.raises(Exception):
         approval.approve(token, action_id, challenge_id,
-                         _assertion(options.challenge, private, count=3))
+                         _assertion(options.challenge, private, count=4))
     assert port.confirm(actor, proposal) is None
 
 
@@ -615,3 +630,135 @@ def test_session_guard_denies_grant_after_recovery(isolated_v02c1b_database):
         assert connection.execute(select(authorization_grants).where(
             authorization_grants.c.action_id == action_id,
         )).all() == []
+
+
+def test_concurrent_approval_and_denial_have_one_terminal_result(isolated_v02c1b_database):
+    from tests.infrastructure.approval.test_webauthn_verifier import _assertion
+    from orchestrator.authorization.contracts import ActionProposal, ActionOperation, ActionLocality
+
+    approval, port, actor, token, private, _ = _approval_parts(isolated_v02c1b_database)
+    proposal = ActionProposal(action_id=uuid4(), operation=ActionOperation.WORKER_STATUS_READ,
+                              resource_id=uuid4(), locality=ActionLocality.LOCAL)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        proof_future = pool.submit(port.confirm, actor, proposal)
+        _wait_for_request(approval, token, proposal.action_id)
+        challenge_id, options = approval.begin_assertion(token, proposal.action_id)
+        barrier = Barrier(2)
+
+        def approve():
+            barrier.wait()
+            try:
+                approval.approve(token, proposal.action_id, challenge_id,
+                                 _assertion(options.challenge, private, count=3))
+                return True
+            except Exception:
+                return False
+
+        def deny():
+            barrier.wait()
+            try:
+                approval.deny(token, proposal.action_id)
+                return True
+            except Exception:
+                return False
+
+        approvals = pool.submit(approve)
+        denials = pool.submit(deny)
+        assert int(approvals.result(timeout=5)) + int(denials.result(timeout=5)) == 1
+        proof = proof_future.result(timeout=3)
+    state = approval.read_request(token, proposal.action_id).state
+    assert state in {"APPROVED", "DENIED"}
+    assert (proof is not None) == (state == "APPROVED")
+
+
+def test_recovery_race_with_guarded_issue_never_leaves_a_live_grant(isolated_v02c1b_database):
+    from sqlalchemy.orm import Session
+    from tests.infrastructure.approval.test_webauthn_verifier import _registration
+    from orchestrator.authorization.contracts import ActionGrant, ActionOperation, ActionLocality
+    from orchestrator.infrastructure.authorization.postgresql import (
+        PostgreSQLAuthorizationStore, authorization_grants,
+    )
+
+    identity, actor, _, recovery_key, _, now = _enrolled_and_logged_in(isolated_v02c1b_database)
+    action_id, approval_id, worker_id = uuid4(), uuid4(), uuid4()
+    with isolated_v02c1b_database.engine.begin() as connection:
+        connection.execute(insert(LOCAL_APPROVAL_METADATA.tables["local_approval_requests"]).values(
+            action_id=action_id, actor_id=actor.actor_id, session_id=actor.session_id,
+            operation="WORKER_STATUS_READ", worker_id=worker_id, state="APPROVED",
+            created_at=now, expires_at=now + timedelta(seconds=60),
+            resolved_at=now, approval_id=approval_id,
+        ))
+    challenge_id, options = identity.begin_recovery(recovery_key)
+    response, _ = _registration(options.challenge, credential_id=b"guarded-race-replacement")
+    store = PostgreSQLAuthorizationStore(
+        lambda: Session(isolated_v02c1b_database.engine), require_local_session=True,
+    )
+    grant = ActionGrant(
+        grant_id=uuid4(), approval_id=approval_id, action_id=action_id,
+        actor_id=actor.actor_id, session_id=actor.session_id,
+        operation=ActionOperation.WORKER_STATUS_READ, resource_id=worker_id,
+        locality=ActionLocality.LOCAL, issued_at=now,
+        expires_at=now + timedelta(minutes=5), consumed_at=None, revoked_at=None,
+    )
+    barrier = Barrier(2)
+
+    def issue():
+        barrier.wait()
+        try:
+            store.issue(grant)
+            return True
+        except Exception:
+            return False
+
+    def recover():
+        barrier.wait()
+        identity.recover_local_actor(recovery_key, response, challenge_id)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        issuance = pool.submit(issue)
+        recovery = pool.submit(recover)
+        recovery.result(timeout=5)
+        issued = issuance.result(timeout=5)
+    with isolated_v02c1b_database.connect() as connection:
+        row = connection.execute(select(authorization_grants).where(
+            authorization_grants.c.action_id == action_id,
+        )).mappings().one_or_none()
+    assert (row is not None) == issued
+    assert row is None or row["revoked_at"] is not None
+
+
+def test_logged_out_session_cannot_consume_unrevoked_grant(isolated_v02c1b_database):
+    from sqlalchemy.orm import Session
+    from orchestrator.authorization.contracts import (
+        ActionGrant, ActionProposal, ActionOperation, ActionLocality,
+        AuthorizationReason,
+    )
+    from orchestrator.infrastructure.authorization.postgresql import PostgreSQLAuthorizationStore
+
+    identity, actor, token, _, _, now = _enrolled_and_logged_in(isolated_v02c1b_database)
+    action_id, approval_id, worker_id = uuid4(), uuid4(), uuid4()
+    with isolated_v02c1b_database.engine.begin() as connection:
+        connection.execute(insert(LOCAL_APPROVAL_METADATA.tables["local_approval_requests"]).values(
+            action_id=action_id, actor_id=actor.actor_id, session_id=actor.session_id,
+            operation="WORKER_STATUS_READ", worker_id=worker_id, state="APPROVED",
+            created_at=now, expires_at=now + timedelta(seconds=60),
+            resolved_at=now, approval_id=approval_id,
+        ))
+    store = PostgreSQLAuthorizationStore(
+        lambda: Session(isolated_v02c1b_database.engine), require_local_session=True,
+    )
+    grant = ActionGrant(
+        grant_id=uuid4(), approval_id=approval_id, action_id=action_id,
+        actor_id=actor.actor_id, session_id=actor.session_id,
+        operation=ActionOperation.WORKER_STATUS_READ, resource_id=worker_id,
+        locality=ActionLocality.LOCAL, issued_at=now,
+        expires_at=now + timedelta(minutes=5), consumed_at=None, revoked_at=None,
+    )
+    store.issue(grant)
+    identity.logout(token)
+    decision = store.consume(grant.grant_id, actor, ActionProposal(
+        action_id=action_id, operation=ActionOperation.WORKER_STATUS_READ,
+        resource_id=worker_id, locality=ActionLocality.LOCAL,
+    ), now)
+    assert not decision.authorized
+    assert decision.reason is AuthorizationReason.REVOKED

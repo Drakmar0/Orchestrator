@@ -94,6 +94,16 @@ def test_local_http_passkey_approval_consumes_one_exact_worker_read(isolated_v02
         assert workers.calls == [worker_id]
         assert client.get(f"/api/actions/{action_id}").json()["state"] == "RESULT_UNCERTAIN"
 
+    # A new server has no in-memory result and must not replay the approved action.
+    restarted = compose_local_approval_app(
+        lambda: Session(isolated_v02c1b_database.engine), workers, 8123,
+        clock=lambda: now,
+    )
+    with TestClient(restarted, base_url="http://localhost:8123") as client:
+        client.cookies.set("orchestrator_session", token)
+        assert client.get(f"/api/actions/{action_id}").json()["state"] == "RESULT_UNCERTAIN"
+        assert workers.calls == [worker_id]
+
     with isolated_v02c1b_database.connect() as connection:
         grant = connection.execute(select(authorization_grants).where(
             authorization_grants.c.action_id == action_id,
