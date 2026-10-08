@@ -1,6 +1,6 @@
 # Orchestrator: decision ledger
 
-Last consolidated: 2026-10-06
+Last consolidated: 2026-10-07
 
 This ledger records durable decisions without treating every historical chat statement as current truth.
 
@@ -58,10 +58,10 @@ Status meanings:
 
 ### D-007 — Real use requires authenticated human approval
 
-- Status: **APPROVED DESIGN**
+- Status: **IMPLEMENTED** for the local C1 Worker-status read.
 - Decision: a local passkey/WebAuthn approval boundary is required before treating approval as production-ready.
-- Consequence: the current core grant mechanism must not be presented as proof that the human approval interface is complete.
-- Sources: branch `feature/v0.2-c1b-passkey-approval`; passkey design commit `77bdce1`.
+- Consequence: C1b now verifies a fresh human passkey assertion for one exact local read, with local identity recovery and key management. This does not authorize general tools, remote/mobile approval, or claim the full product is operational.
+- Sources: C1b design; integrated implementation through `79c9878`; 2173 tests on merged `main` with real PostgreSQL and a manual Windows Hello read.
 
 ### D-008 — Hybrid continuity needs an off-PC coordinator
 
