@@ -102,6 +102,16 @@ def isolated_v02c_database(postgres_dsn: str) -> IsolatedPostgresDatabase:
     )
 
 
+@pytest.fixture(scope="session")
+def isolated_v02c1b_database(postgres_dsn: str) -> IsolatedPostgresDatabase:
+    """Exercise local passkey approval at its exact revision."""
+    yield from _isolated_database(
+        postgres_dsn,
+        prefix="orch_v02c1b_test",
+        revision="0007_v02c1b_local_approval",
+    )
+
+
 def _isolated_database(
     postgres_dsn: str,
     *,

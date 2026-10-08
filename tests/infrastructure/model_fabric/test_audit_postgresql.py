@@ -125,4 +125,4 @@ def test_audit_migration_extends_only_the_current_head() -> None:
     scripts = ScriptDirectory.from_config(config)
     revision = scripts.get_revision("0004_v02a_model_invocations")
     assert revision.down_revision == "0003_v01c_operational_healthcheck"
-    assert scripts.get_current_head() == "0006_v02c_action_grants"
+    assert scripts.get_current_head() == "0007_v02c1b_local_approval"

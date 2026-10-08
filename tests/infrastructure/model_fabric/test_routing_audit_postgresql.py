@@ -114,7 +114,7 @@ def test_route_migration_follows_invocation_migration() -> None:
     config = Config()
     config.set_main_option("script_location", str(root / "migrations"))
     scripts = ScriptDirectory.from_config(config)
-    assert scripts.get_current_head() == "0006_v02c_action_grants"
+    assert scripts.get_current_head() == "0007_v02c1b_local_approval"
     assert scripts.get_revision("0005_v02b_model_routes").down_revision == (
         "0004_v02a_model_invocations"
     )
